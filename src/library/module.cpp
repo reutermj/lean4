@@ -443,6 +443,22 @@ static object * mk_compacted_region(b_obj_arg ofname, object * root,
     return r;
 }
 
+// A part stored in a library bundle is named `<bundle>?<offset>+<size>` (see `ModuleSetup.load`).
+// Parts are page-aligned in the bundle, so they can be mapped exactly like a file of their own.
+static bool parse_bundle_member(std::string const & fn, std::string & path, off_t & offset, size_t & size) {
+    size_t q = fn.rfind('?');
+    if (q == std::string::npos) return false;
+    size_t plus = fn.find('+', q);
+    if (plus == std::string::npos || plus == q + 1 || plus + 1 == fn.size()) return false;
+    for (size_t i = q + 1; i < fn.size(); i++) {
+        if (i != plus && (fn[i] < '0' || fn[i] > '9')) return false;
+    }
+    path = fn.substr(0, q);
+    offset = static_cast<off_t>(std::stoull(fn.substr(q + 1, plus - q - 1)));
+    size = static_cast<size_t>(std::stoull(fn.substr(plus + 1)));
+    return true;
+}
+
 // Implements `Lean.CompactedRegion.read`. Loads a compacted region from disk. `odep_regions`
 // carries `CompactedRegion`s whose address ranges must be known to resolve cross-region pointers
 // in this file. Returns `(α × CompactedRegion)`, where `α` is the type the Lean caller asks the
@@ -451,6 +467,10 @@ static object * mk_compacted_region(b_obj_arg ofname, object * root,
 // Supports both `v2` and `v3` formats.
 extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_obj_arg odep_regions, object *) {
     std::string olean_fn(lean_string_cstr(ofname));
+    std::string file_fn = olean_fn;
+    off_t part_offset = 0;
+    size_t part_size = 0;
+    bool in_bundle = parse_bundle_member(olean_fn, file_fn, part_offset, part_size);
     try {
         std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
 #ifdef LEAN_WINDOWS
@@ -465,7 +485,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
         }
         file_descriptor fd(raw_fd);
 #else
-        file_descriptor fd(open(olean_fn.c_str(), O_RDONLY));
+        file_descriptor fd(open(file_fn.c_str(), O_RDONLY));
         if (!fd) {
             return io_result_mk_error((sstream() << "failed to open file '" << olean_fn << "': " << strerror(errno)).str());
         }
@@ -475,7 +495,10 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
         if (fstat(fd.get(), &st) == -1) {
             return io_result_mk_error((sstream() << "failed to stat file '" << olean_fn << "': " << strerror(errno)).str());
         }
-        size_t size = st.st_size;
+        size_t size = in_bundle ? part_size : static_cast<size_t>(st.st_size);
+        if (in_bundle && lseek(fd.get(), part_offset, SEEK_SET) != part_offset) {
+            return io_result_mk_error((sstream() << "failed to seek in bundle '" << olean_fn << "': " << strerror(errno)).str());
+        }
 
         olean_header default_header = {};
         olean_header header;
@@ -531,7 +554,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
 #endif
             ;
         buffer = static_cast<char *>(mmap(base_addr, size, PROT_READ | PROT_WRITE,
-            mmap_flags, fd.get(), 0));
+            mmap_flags, fd.get(), part_offset));
         if (buffer != MAP_FAILED && buffer == base_addr) {
             is_mmap = true;
         } else {
@@ -556,7 +579,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
 
         if (!buffer) {
             buffer = static_cast<char *>(malloc(size));
-            lseek(fd.get(), 0, SEEK_SET);
+            lseek(fd.get(), part_offset, SEEK_SET);
             ssize_t r = readn(fd.get(), buffer, size);
             if (r < 0 || r != static_cast<ssize_t>(size)) {
                 free(buffer);

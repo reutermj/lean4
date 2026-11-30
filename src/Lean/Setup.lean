@@ -203,6 +203,12 @@ structure ModuleSetup where
   imports? : Option (Array Import) := none
   /-- Pre-resolved artifacts of transitively imported modules. -/
   importArts : NameMap ImportArtifacts := {}
+  /--
+  Library bundles: single files holding the artifacts of many modules. Every module in a bundle
+  that {lit}`importArts` does not list is imported from the bundle (see
+  {lit}`ModuleSetup.withBundles`).
+  -/
+  importBundles? : Option (Array System.FilePath) := none
   /-- Dynamic libraries to load with the module. -/
   dynlibs : Array System.FilePath := #[]
   /-- Plugins to initialize with the module. -/
@@ -211,9 +217,28 @@ structure ModuleSetup where
   options : LeanOptions := {}
   deriving Repr, Inhabited, ToJson, FromJson
 
+/--
+Adds the modules of {lit}`ModuleSetup.importBundles?` to {lit}`ModuleSetup.importArts`.
+
+A bundle starts with one line of JSON mapping each module to its parts in the shape of
+{lit}`ImportArtifacts`, where each part is {lit}`offset+size` within the bundle. Parts are
+page-aligned, so the loader maps {lit}`<bundle>?<offset>+<size>` like a file of its own.
+-/
+def ModuleSetup.withBundles (setup : ModuleSetup) : IO ModuleSetup := do
+  let mut importArts := setup.importArts
+  for bundle in setup.importBundles?.getD #[] do
+    let h ← IO.FS.Handle.mk bundle .read
+    let index : NameMap (Array (Array String)) ←
+      IO.ofExcept <| (Json.parse (← h.getLine) >>= fromJson?).mapError
+        (s!"invalid bundle index in {bundle}: " ++ ·)
+    importArts := index.foldl (init := importArts) fun arts mod parts =>
+      if arts.contains mod then arts
+      else arts.insert mod (.ofArrays (parts.map (·.map fun part => ⟨s!"{bundle}?{part}"⟩)))
+  return { setup with importArts }
+
 /-- Load a {lean}`ModuleSetup` from a JSON file. -/
 def ModuleSetup.load (path : System.FilePath) : IO ModuleSetup := do
   let contents ← IO.FS.readFile path
   match Json.parse contents >>= fromJson? with
-  | .ok info => pure info
+  | .ok (info : ModuleSetup) => info.withBundles
   | .error msg => throw <| IO.userError s!"failed to load header from {path}: {msg}"
