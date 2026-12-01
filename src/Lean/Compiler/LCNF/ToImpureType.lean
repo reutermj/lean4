@@ -135,35 +135,54 @@ where
     else
       nameToImpureType declName
 
-/-- The byte size of a scalar impure type that may be a field of an `[unboxed_struct]`. -/
-def unboxedFieldSize? : Expr → Option Nat
-  | ImpureType.uint8 => some 1
-  | ImpureType.uint16 => some 2
-  | ImpureType.uint32 | ImpureType.float32 => some 4
-  | ImpureType.uint64 | ImpureType.float => some 8
-  | _ => none
+/-- The C size and alignment of a field of an `[unboxed_struct]`: a scalar, or another
+`[unboxed_struct]`, which is laid out inline. -/
+def unboxedFieldLayout? (type : Expr) : Option (Nat × Nat) :=
+  match type.struct?, type.cAlign? with
+  | some (_, size), some align => some (size, align)
+  | none, some align => some (align, align)
+  | _, _ => none
 
-/-- The `struct` type of an `[unboxed_struct]`, whose constructor fields must all be scalars. -/
+/--
+The layout C gives the struct corresponding to the `[unboxed_struct]` constructor `ctorInfo`: for
+each field its impure type and byte offset (`none` for an erased field), then the size and the
+alignment. Fields are in declaration order, each at the next multiple of its alignment, and the
+size is a multiple of the largest alignment, so the struct's bytes are those of the C struct.
+-/
+def unboxedLayout (typeName : Name) (ctorInfo : ConstructorVal) :
+    CoreM (Array (Option (Expr × Nat)) × Nat × Nat) :=
+  Meta.MetaM.run' <| Meta.forallTelescope ctorInfo.type fun params _ => do
+    let mut fields := #[]
+    let mut offset := 0
+    let mut align := 1
+    for field in params[ctorInfo.numParams...*] do
+      let fieldType ← field.fvarId!.getType
+      let monoFieldType ← toMonoType (← toLCNFType fieldType)
+      if monoFieldType.isErased then
+        fields := fields.push none
+        continue
+      let type ← toImpureType monoFieldType
+      let some (size, fieldAlign) := unboxedFieldLayout? type
+        | throwError "`[unboxed_struct]` `{typeName}` has field of type `{fieldType}`; only \
+            `UInt8`, `UInt16`, `UInt32`, `UInt64`, `Float32`, `Float` and `[unboxed_struct]` \
+            fields are supported"
+      offset := (offset + fieldAlign - 1) / fieldAlign * fieldAlign
+      fields := fields.push (some (type, offset))
+      offset := offset + size
+      align := max align fieldAlign
+    return (fields, (offset + align - 1) / align * align, align)
+
+/-- The `struct` type of an `[unboxed_struct]`. -/
 def unboxedStructType (inductiveVal : InductiveVal) : CoreM Expr := do
   let [ctorName] := inductiveVal.ctors
     | throwError "`[unboxed_struct]` `{inductiveVal.name}` must have exactly one constructor"
   if inductiveVal.isRec || inductiveVal.numIndices != 0 then
     throwError "`[unboxed_struct]` `{inductiveVal.name}` must be a non-recursive structure"
   let some (.ctorInfo ctorInfo) := (← getEnv).find? ctorName | unreachable!
-  let ssize ← Meta.MetaM.run' <| Meta.forallTelescope ctorInfo.type fun params _ => do
-    let mut ssize := 0
-    for field in params[ctorInfo.numParams...*] do
-      let fieldType ← field.fvarId!.getType
-      let monoFieldType ← toMonoType (← toLCNFType fieldType)
-      if monoFieldType.isErased then continue
-      let some size := unboxedFieldSize? (← toImpureType monoFieldType)
-        | throwError "`[unboxed_struct]` `{inductiveVal.name}` has field of type `{fieldType}`; \
-            only `UInt8`, `UInt16`, `UInt32`, `UInt64`, `Float32` and `Float` fields are supported"
-      ssize := ssize + size
-    return ssize
-  if ssize == 0 then
+  let (fields, size, align) ← unboxedLayout inductiveVal.name ctorInfo
+  if fields.all Option.isNone then
     throwError "`[unboxed_struct]` `{inductiveVal.name}` has no scalar fields"
-  return ImpureType.struct inductiveVal.name ssize
+  return ImpureType.struct inductiveVal.name size align
 
 /--
 Computes the IR (impure) type of `name` from scratch by inspecting its constructors. For inductives
@@ -274,6 +293,15 @@ where
     layout.ctorInfo.checkValid
   fillCache : CoreM CtorLayout := do
     let .some (.ctorInfo ctorInfo) := (← getEnv).find? ctorName | unreachable!
+    -- An `[unboxed_struct]`'s fields sit where C puts them, in the value and in its boxed form.
+    if (← nameToImpureType ctorInfo.induct).isStruct then
+      let (fields, size, _) ← unboxedLayout ctorInfo.induct ctorInfo
+      return {
+        ctorInfo := { name := ctorName, cidx := ctorInfo.cidx, size := 0, usize := 0, ssize := size }
+        fieldInfo := fields.map fun
+          | some (type, offset) => .scalar ((unboxedFieldLayout? type).map (·.1) |>.getD 0) offset type
+          | none => .erased
+      }
     Meta.MetaM.run' <| Meta.forallTelescopeReducing ctorInfo.type fun params _ => do
       let mut fields : Array CtorFieldInfo := .emptyWithCapacity ctorInfo.numFields
       let mut nextIdx := 0

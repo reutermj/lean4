@@ -53,20 +53,25 @@ def bindJoinPoint (fvarId : FVarId) : M JoinPointId := do
 def freshVar : M VarId := do
   modifyGet fun s => ⟨{ idx := s.nextVarId }, { s with nextVarId := s.nextVarId + 1 }⟩
 
-/--
-Copies the scalar bytes of the `[unboxed_struct]` object `src` of `ssize` bytes into a new object
-`dst`. The interpreter represents struct values as objects without reference counts, so boxing and
-unboxing copy rather than share.
--/
-def copyStruct (dst src : VarId) (typeName : Name) (ssize : Nat) (k : FnBody) : M FnBody := do
-  let words := ssize / 8
+/-- Copies `n` scalar bytes from offset `srcOff` of object `src` to offset `dstOff` of `dst`. -/
+def copyBytes (dst src : VarId) (srcOff dstOff n : Nat) (k : FnBody) : M FnBody := do
+  let words := n / 8
   let chunks := (List.range words).map (fun i => (8 * i, IRType.uint64)) ++
-    (List.range (ssize % 8)).map (fun i => (8 * words + i, IRType.uint8))
+    (List.range (n % 8)).map (fun i => (8 * words + i, IRType.uint8))
   let mut body := k
   for (off, ty) in chunks.reverse do
     let t ← freshVar
-    body := .vdecl t ty (.sproj 0 off src) (.sset dst 0 off t ty body)
-  return .vdecl dst .object (.ctor ⟨typeName, 0, 0, 0, ssize⟩ #[]) body
+    body := .vdecl t ty (.sproj 0 (srcOff + off) src) (.sset dst 0 (dstOff + off) t ty body)
+  return body
+
+/--
+A new object holding the `ssize` bytes of an `[unboxed_struct]` at offset `srcOff` of `src`. The
+interpreter represents struct values as objects without reference counts, so boxing, unboxing and
+projecting a nested struct copy rather than share.
+-/
+def copyStruct (dst src : VarId) (typeName : Name) (ssize : Nat) (k : FnBody) (srcOff := 0) :
+    M FnBody := do
+  return .vdecl dst .object (.ctor ⟨typeName, 0, 0, 0, ssize⟩ #[]) (← copyBytes dst src srcOff 0 ssize k)
 
 def bindErased (fvarId : FVarId) : M Unit := do
   modify fun s => { s with vars := s.vars.insertIfNew fvarId .erased }
@@ -129,6 +134,8 @@ partial def lowerCode (c : LCNF.Code .impure) : M FnBody := do
   | .sset fvarId i offset y type k _ =>
     let .var y ← getFVarValue y | unreachable!
     let .var fvarId ← getFVarValue fvarId | unreachable!
+    if let some (_, ssize) := type.struct? then
+      return ← copyBytes fvarId y 0 offset ssize (← lowerCode k)
     return .sset fvarId i offset y (toIRType type) (← lowerCode k)
   | .uset fvarId i y k _ =>
     let .var y ← getFVarValue y | unreachable!
@@ -164,7 +171,10 @@ partial def lowerLet (decl : LCNF.LetDecl .impure) (k : LCNF.Code .impure) : M F
     withGetFVarValue var fun var =>
       continueLet (.uproj i var)
   | .sproj i offset var _ =>
-    withGetFVarValue var fun var =>
+    withGetFVarValue var fun var => do
+      if let some (typeName, ssize) := decl.type.struct? then
+        let dst ← bindVar decl.fvarId
+        return ← copyStruct dst var typeName ssize (← lowerCode k) (srcOff := offset)
       continueLet (.sproj i offset var)
   | .ctor info args _ => continueLet (.ctor (lowerCtorInfo info) (← args.mapM lowerArg))
   | .fap fn args => continueLet (.fap fn (← args.mapM lowerArg))

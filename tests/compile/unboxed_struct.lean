@@ -11,6 +11,22 @@
   z : Float
   w : UInt16
 
+/-- Laid out as C would: `tag` at 0, `p` at 1 (3 bytes, aligned to 1), `w` at 4, `f` at 8; 16 bytes. -/
+@[unboxed_struct] structure Pixel where
+  r : UInt8
+  g : UInt8
+  b : UInt8
+  deriving DecidableEq, Inhabited
+
+@[unboxed_struct] structure Px where
+  tag : UInt8
+  p : Pixel
+  w : UInt32
+  f : Float
+  deriving Inhabited
+
+@[noinline] def brighten (x : Px) : Px := { x with p := { x.p with g := x.p.g + 1 }, w := x.w * 2 }
+
 structure Holder where
   w : W2
   n : Nat
@@ -67,5 +83,8 @@ def main : IO Unit := do
   IO.println s!"io: {v.b}"
   let (wl, st) := walk 7
   IO.println s!"loop: {wl.a} {wl.b} {st}"
+  let px := brighten ⟨7, ⟨1, 2, 3⟩, 10, 0.5⟩
+  let pxs : Array Px := #[px, brighten px]
+  IO.println s!"nested: {px.tag} {px.p.r} {px.p.g} {px.p.b} {px.w} {px.f} {pxs[1]!.p.g} {decide (px.p = ⟨1, 3, 3⟩)}"
   match mk 30 with
   | ⟨a, b⟩ => IO.println s!"match: {a} {b}"

@@ -585,9 +585,9 @@ where
 
   emitCtor (info : CtorInfo) (args : Array (Arg .impure)) : EmitM Unit := do
     if decl.type.isStruct then
-      -- Nothing to do: the `sset`s that follow write every byte, since fields sorted by size
-      -- leave no padding.
-      pure ()
+      -- The `sset`s that follow fill the fields; zero the padding between them, as C code
+      -- reading the bytes may compare or copy them.
+      emit "memset(&"; emit decl.binderName; emit ", 0, sizeof("; emit decl.binderName; emitLn "));"
     else if info.size == 0 && info.usize == 0 && info.ssize == 0 then do
       withEmitAssignment do emitCApp1 "lean_box" info.cidx
     else do
@@ -626,9 +626,18 @@ where
       emitCApp2 "lean_ctor_get_usize" fvarId i
 
   emitSproj (n : Nat) (offset : Nat) (fvarId : FVarId) : EmitM Unit := do
+    let nm ← EmitToString.toEmitString decl.binderName
+    -- A nested struct's C type is padded to its alignment: copy exactly its bytes.
+    let size := match decl.type.struct? with
+      | some (_, ssize) => toString ssize
+      | none => s!"sizeof({nm})"
     if (← getType fvarId).isStruct then
       emit "memcpy(&"; emit decl.binderName; emit ", "; emit fvarId; emit ".data + "; emit offset
-      emit ", sizeof("; emit decl.binderName; emitLn "));"
+      emit ", "; emit size; emitLn ");"
+    else if decl.type.isStruct then
+      -- A struct field of a constructor object: its bytes are in the object's scalar area.
+      emit "memcpy(&"; emit decl.binderName; emit ", (uint8_t*)lean_ctor_obj_cptr("; emit fvarId
+      emit ") + "; emit (offsetExpression n offset); emit ", "; emit size; emitLn ");"
     else
       withEmitAssignment do
         emitCApp2 decl.type.sprojOpName fvarId (offsetExpression n offset)
@@ -870,9 +879,16 @@ where
     emitLn ";"
 
   emitSset (fvarId : FVarId) (i : Nat) (offset : Nat) (y : FVarId) (ty : Expr) : EmitM Unit := do
+    let nm ← EmitToString.toEmitString y
+    let size := match ty.struct? with
+      | some (_, ssize) => toString ssize
+      | none => s!"sizeof({nm})"
     if (← getType fvarId).isStruct then
       emit "memcpy("; emit fvarId; emit ".data + "; emit offset; emit ", &"; emit y
-      emit ", sizeof("; emit y; emitLn "));"
+      emit ", "; emit size; emitLn ");"
+    else if ty.isStruct then
+      emit "memcpy((uint8_t*)lean_ctor_obj_cptr("; emit fvarId; emit ") + "
+      emit (offsetExpression i offset); emit ", &"; emit y; emit ", "; emit size; emitLn ");"
     else
       emitCApp3 ty.ssetOpName fvarId (offsetExpression i offset) y
       emitLn ";"
