@@ -171,7 +171,7 @@ partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .
         k.toImpure
       else
         let type ← nameToImpureType ctorVal.induct
-        if type.isScalar then
+        if type.isScalar && !type.isStruct then
           let decl := ⟨decl.fvarId, decl.binderName, type, .lit (.impureTypeScalarNumLit type ctorVal.cidx)⟩
           let res ← continueLet decl
           return res
@@ -207,7 +207,9 @@ partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .
             | some .erased => loop (i + 1)
             | none => k.toImpure
           loop 0
-        let decl := ⟨decl.fvarId, decl.binderName, ctorInfo.type, .ctor ctorInfo objArgs⟩
+        -- An `[unboxed_struct]` is built as a value: its `sset`s fill the struct, not an object.
+        let declType := if type.isStruct then type else ctorInfo.type
+        let decl := ⟨decl.fvarId, decl.binderName, declType, .ctor ctorInfo objArgs⟩
         modifyLCtx fun lctx => lctx.addLetDecl decl
         return attachLetDecls spills (.let decl (← lowerNonObjectFields))
     | some (.defnInfo ..) | some (.opaqueInfo ..) => mkFap name irArgs
@@ -293,6 +295,26 @@ partial def Code.toImpure (c : Code .pure) : ToImpureM (Code .impure) := do
         else
           addSubst p.fvarId .erased
       k.toImpure
+    else if (← nameToImpureType c.typeName).isStruct then
+      -- An `[unboxed_struct]` has one constructor: its fields are projections of the value.
+      withNormFVarResult (← normFVar c.discr) fun discr => do
+        let some (Alt.alt ctorName ps k _) := c.alts[0]? | unreachable!
+        let ⟨ctorInfo, fields⟩ ← getCtorLayout ctorName
+        let rec loop (i : Nat) : ToImpureM (Code .impure) := do
+          match ps[i]?, fields[i]? with
+          | some param, some field =>
+            let ⟨result, type⟩ := lowerProj discr #[] ctorInfo field
+            match result with
+            | .erased =>
+              addSubst param.fvarId .erased
+              loop (i + 1)
+            | _ =>
+              let decl := ⟨param.fvarId, param.binderName, type, result⟩
+              modifyLCtx fun lctx => lctx.addLetDecl decl
+              return .let decl (← loop (i + 1))
+          | none, none => k.toImpure
+          | _, _ => panic! "mismatched fields and params"
+        loop 0
     else
       -- `casesOn` for inductive predicates should have already been expanded.
       withNormFVarResult (← normFVar c.discr) fun discr => do

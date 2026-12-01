@@ -15,6 +15,8 @@ import Lean.Compiler.LCNF.PropagateBorrow
 
 namespace Lean.Compiler.LCNF
 
+open Lean.Compiler.LCNF.ImpureType
+
 /-!
 This module implements the insertion of reset-reuse instructions into lambda pure as described in
 "Counting Immutable Beans" (https://arxiv.org/pdf/1908.05647). The insertion happens before we
@@ -101,7 +103,8 @@ where
       return (c.updateCont! k, changed)
     match c with
     | .let decl@{ value := .ctor info' ys _, .. } k =>
-      if ← mayReuse info info' then
+      -- An `[unboxed_struct]` is a value, not a memory cell to reuse.
+      if !decl.type.isStruct && (← mayReuse info info') then
         let updateNecessary := info.cidx != info'.cidx
         let code := .let (← decl.update decl.type (.reuse w info' updateNecessary ys)) k
         return (code, true)

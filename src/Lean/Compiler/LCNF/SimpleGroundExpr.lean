@@ -211,6 +211,8 @@ where
       | .str .. => failure
       go k
     | .ctor i objArgs =>
+      -- An `[unboxed_struct]` value is not a heap object, so it cannot be a static one.
+      if decl.type.isStruct then failure
       if i.isScalar then
         record decl.fvarId (.arg (.tagged i.cidx))
         go k

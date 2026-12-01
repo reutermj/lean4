@@ -310,7 +310,7 @@ where
         return currentType
     | .lit (.str ..) =>
       return object
-    | .ctor i _ => return i.type
+    | .ctor i _ => return if currentType.isStruct then currentType else i.type
     | .fvar .. | .lit .. | .sproj .. | .oproj .. | .reset .. | .reuse .. =>
       return currentType
     | .box .. | .unbox .. | .isShared .. => unreachable!

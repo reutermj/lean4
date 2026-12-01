@@ -13,6 +13,8 @@ import Init.Data.Format.Macro
 
 namespace Lean.Compiler.LCNF
 
+open Lean.Compiler.LCNF.ImpureType
+
 def impureTypeForEnum (numCtors : Nat) : Expr :=
   if numCtors == 1 then
     ImpureType.tagged
@@ -34,6 +36,18 @@ modules.
 -/
 builtin_initialize impureTypeExt : MapDeclarationExtension Expr ←
   mkMapDeclarationExtension (asyncMode := .sync)
+
+/--
+Marks a structure whose fields are all scalars to be passed and stored by value, as a C struct,
+instead of as a heap-allocated constructor object.
+-/
+@[builtin_doc]
+builtin_initialize unboxedStructAttr : TagAttribute ←
+  -- Applied before elaboration: the representation of an inductive type is computed when it is
+  -- declared. Its shape is checked then, by `unboxedStructType`.
+  registerTagAttribute `unboxed_struct
+    "pass and store a structure of scalar fields by value instead of as a heap object"
+    (fun _ => pure ()) (applicationTime := .beforeElaboration)
 
 builtin_initialize impureTrivialStructureInfoExt :
     MapDeclarationExtension (Option TrivialStructureInfo) ←
@@ -78,43 +92,6 @@ def builtinImpureType? : Name → Option Expr
   | _ => none
 
 /--
-Computes the IR (impure) type of `name` from scratch by inspecting its constructors. For inductives
-this walks the constructor field types, so it must run in the defining module, where those types
-(including private ones) are accessible.
--/
-def computeImpureType (name : Name) : CoreM Expr := do
-  if let some type := builtinImpureType? name then return type
-  let env ← Lean.getEnv
-  let some (.inductInfo inductiveVal) := env.find? name | return ImpureType.tobject
-  let ctorNames := inductiveVal.ctors
-  let numCtors := ctorNames.length
-  let mut numScalarCtors := 0
-  for ctorName in ctorNames do
-    let some (.ctorInfo ctorInfo) := env.find? ctorName | unreachable!
-    let hasRelevantField ← Meta.MetaM.run' <|
-                           Meta.forallTelescope ctorInfo.type fun params _ => do
-      for field in params[ctorInfo.numParams...*] do
-        let fieldType ← field.fvarId!.getType
-        let lcnfFieldType ← toLCNFType fieldType
-        let monoFieldType ← toMonoType lcnfFieldType
-        if !monoFieldType.isErased then return true
-      return false
-    if !hasRelevantField then
-      numScalarCtors := numScalarCtors + 1
-  if numScalarCtors == numCtors then
-    return impureTypeForEnum numCtors
-  else if numScalarCtors == 0 then
-    return ImpureType.object
-  else
-    return ImpureType.tobject
-
-/-- Eagerly computes and persists the IR type of inductive `name`; see `compileDecls`. -/
-public def setImpureType (name : Name) : CoreM Unit := do
-  if (builtinImpureType? name).isSome then return
-  unless (impureTypeExt.find? (← getEnv) name).isSome do
-    modifyEnv (impureTypeExt.insert · name (← computeImpureType name))
-
-/--
 Returns the IR (impure) type representation of `name`. Requires `compileDecls` to have been run for
 inductive type `name`.
 -/
@@ -157,6 +134,75 @@ where
       toImpureType monoType
     else
       nameToImpureType declName
+
+/-- The byte size of a scalar impure type that may be a field of an `[unboxed_struct]`. -/
+def unboxedFieldSize? : Expr → Option Nat
+  | ImpureType.uint8 => some 1
+  | ImpureType.uint16 => some 2
+  | ImpureType.uint32 | ImpureType.float32 => some 4
+  | ImpureType.uint64 | ImpureType.float => some 8
+  | _ => none
+
+/-- The `struct` type of an `[unboxed_struct]`, whose constructor fields must all be scalars. -/
+def unboxedStructType (inductiveVal : InductiveVal) : CoreM Expr := do
+  let [ctorName] := inductiveVal.ctors
+    | throwError "`[unboxed_struct]` `{inductiveVal.name}` must have exactly one constructor"
+  if inductiveVal.isRec || inductiveVal.numIndices != 0 then
+    throwError "`[unboxed_struct]` `{inductiveVal.name}` must be a non-recursive structure"
+  let some (.ctorInfo ctorInfo) := (← getEnv).find? ctorName | unreachable!
+  let ssize ← Meta.MetaM.run' <| Meta.forallTelescope ctorInfo.type fun params _ => do
+    let mut ssize := 0
+    for field in params[ctorInfo.numParams...*] do
+      let fieldType ← field.fvarId!.getType
+      let monoFieldType ← toMonoType (← toLCNFType fieldType)
+      if monoFieldType.isErased then continue
+      let some size := unboxedFieldSize? (← toImpureType monoFieldType)
+        | throwError "`[unboxed_struct]` `{inductiveVal.name}` has field of type `{fieldType}`; \
+            only `UInt8`, `UInt16`, `UInt32`, `UInt64`, `Float32` and `Float` fields are supported"
+      ssize := ssize + size
+    return ssize
+  if ssize == 0 then
+    throwError "`[unboxed_struct]` `{inductiveVal.name}` has no scalar fields"
+  return ImpureType.struct inductiveVal.name ssize
+
+/--
+Computes the IR (impure) type of `name` from scratch by inspecting its constructors. For inductives
+this walks the constructor field types, so it must run in the defining module, where those types
+(including private ones) are accessible.
+-/
+def computeImpureType (name : Name) : CoreM Expr := do
+  if let some type := builtinImpureType? name then return type
+  let env ← Lean.getEnv
+  let some (.inductInfo inductiveVal) := env.find? name | return ImpureType.tobject
+  if unboxedStructAttr.hasTag env name then
+    return ← unboxedStructType inductiveVal
+  let ctorNames := inductiveVal.ctors
+  let numCtors := ctorNames.length
+  let mut numScalarCtors := 0
+  for ctorName in ctorNames do
+    let some (.ctorInfo ctorInfo) := env.find? ctorName | unreachable!
+    let hasRelevantField ← Meta.MetaM.run' <|
+                           Meta.forallTelescope ctorInfo.type fun params _ => do
+      for field in params[ctorInfo.numParams...*] do
+        let fieldType ← field.fvarId!.getType
+        let lcnfFieldType ← toLCNFType fieldType
+        let monoFieldType ← toMonoType lcnfFieldType
+        if !monoFieldType.isErased then return true
+      return false
+    if !hasRelevantField then
+      numScalarCtors := numScalarCtors + 1
+  if numScalarCtors == numCtors then
+    return impureTypeForEnum numCtors
+  else if numScalarCtors == 0 then
+    return ImpureType.object
+  else
+    return ImpureType.tobject
+
+/-- Eagerly computes and persists the IR type of inductive `name`; see `compileDecls`. -/
+public def setImpureType (name : Name) : CoreM Unit := do
+  if (builtinImpureType? name).isSome then return
+  unless (impureTypeExt.find? (← getEnv) name).isSome do
+    modifyEnv (impureTypeExt.insert · name (← computeImpureType name))
 
 public inductive CtorFieldInfo where
   | erased
@@ -263,7 +309,13 @@ where
         | ImpureType.float =>
           has8BScalar := true
           .pure <| .scalar 8 0 ImpureType.float
-        | _ => unreachable!
+        | _ =>
+          -- An `[unboxed_struct]` field of another constructor is stored boxed.
+          if irFieldType.isStruct then
+            let i := nextIdx
+            nextIdx := nextIdx + 1
+            pure <| .object i ImpureType.object
+          else unreachable!
         fields := fields.push ctorField
       if numSpillObjs nextIdx > 0 then
         fields := fields.map fun

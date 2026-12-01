@@ -447,9 +447,28 @@ to be passed around etc. at this point in the pipeline.
 def void : Expr := .const ``lcVoid []
 
 /--
+`struct T n` is a value of the `@[unboxed_struct]` structure `T`, whose constructor's fields are
+scalars occupying `n` bytes; it is passed and stored by value like a scalar, and boxed into an
+ordinary constructor object of `T`.
+-/
+def struct (typeName : Name) (ssize : Nat) : Expr :=
+  mkApp2 (.const `lcStruct []) (.const typeName []) (.lit (.natVal ssize))
+
+/-- The structure and scalar size of a `struct` type. -/
+def Lean.Expr.struct? : Expr → Option (Name × Nat)
+  | .app (.app (.const `lcStruct _) (.const typeName _)) (.lit (.natVal ssize)) =>
+    some (typeName, ssize)
+  | _ => none
+
+def Lean.Expr.isStruct : Expr → Bool
+  | .app (.app (.const `lcStruct _) _) _ => true
+  | _ => false
+
+/--
 Whether the type is a scalar as opposed to a pointer (or a value disguised as a pointer).
 -/
 def Lean.Expr.isScalar : Expr → Bool
+  | .app (.app (.const `lcStruct _) _) _ => true
   | ImpureType.float    => true
   | ImpureType.float32  => true
   | ImpureType.uint8    => true
@@ -489,6 +508,7 @@ The boxed version of types.
 def Lean.Expr.boxed : Expr → Expr
   | ImpureType.object | ImpureType.float | ImpureType.float32 | ImpureType.uint64 =>
     ImpureType.object
+  | .app (.app (.const `lcStruct _) _) _ => ImpureType.object
   | ImpureType.void | ImpureType.tagged | ImpureType.uint8 | ImpureType.uint16 => ImpureType.tagged
   | _ => ImpureType.tobject
 

@@ -6,6 +6,7 @@ Authors: Cameron Zwarich
 module
 
 prelude
+import Lean.Compiler.LCNF.ToImpureType
 public import Lean.Compiler.ClosedTermCache
 public import Lean.Compiler.NeverExtractAttr
 public import Lean.Compiler.LCNF.Internalize
@@ -17,6 +18,8 @@ meta import Init.Data.FloatArray.Basic
 public section
 
 namespace Lean.Compiler.LCNF
+
+open Lean.Compiler.LCNF.ImpureType
 namespace ExtractClosed
 
 abbrev ExtractM := StateRefT (Array (CodeDecl .pure)) CompilerM
@@ -173,7 +176,8 @@ partial def visitCode (code : Code .pure) : M (Code .pure) := do
         let name ← performExtraction decl
         let decl ← decl.updateValue (.const name [] #[])
         return code.updateLet! decl (← visitCode k)
-      else if (← shouldExtractLetValue true decl.value) then
+      -- An `[unboxed_struct]` value is cheaper to build in place than to read from a global.
+      else if !(← toImpureType decl.type).isStruct && (← shouldExtractLetValue true decl.value) then
         let name ← performExtraction decl
         let decl ← decl.updateValue (.const name [] #[])
         return code.updateLet! decl (← visitCode k)

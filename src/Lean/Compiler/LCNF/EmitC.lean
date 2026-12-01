@@ -41,7 +41,9 @@ def Lean.Expr.toCType : Expr → String
   | tobject => "lean_object*"
   | erased => "lean_object*"
   | void => "lean_object*"
-  | _ => unreachable!
+  | t => match Lean.Expr.struct? t with
+    | some (_, ssize) => s!"lean_sstruct_{ssize}"
+    | none => unreachable!
 
 def Lean.Expr.unboxOpName (t : Expr) : String :=
   match t with
@@ -279,6 +281,7 @@ def emitFileHeader : EmitM Unit := do
   env.imports.forM fun m => emit (" " ++ toString m)
   emitLn ""
   emitLn "#include <lean/lean.h>"
+  emitLn "#include <string.h>"
   emitLns [
     "#if defined(__clang__)",
     "#pragma clang diagnostic ignored \"-Wunused-parameter\"",
@@ -581,7 +584,11 @@ where
       emitCApp3 "lean_ctor_set" targetId i arg; emitLn ";"
 
   emitCtor (info : CtorInfo) (args : Array (Arg .impure)) : EmitM Unit := do
-    if info.size == 0 && info.usize == 0 && info.ssize == 0 then do
+    if decl.type.isStruct then
+      -- Nothing to do: the `sset`s that follow write every byte, since fields sorted by size
+      -- leave no padding.
+      pure ()
+    else if info.size == 0 && info.usize == 0 && info.ssize == 0 then do
       withEmitAssignment do emitCApp1 "lean_box" info.cidx
     else do
       withEmitAssignment do emitAllocCtor info
@@ -619,8 +626,12 @@ where
       emitCApp2 "lean_ctor_get_usize" fvarId i
 
   emitSproj (n : Nat) (offset : Nat) (fvarId : FVarId) : EmitM Unit := do
-    withEmitAssignment do
-      emitCApp2 decl.type.sprojOpName fvarId (offsetExpression n offset)
+    if (← getType fvarId).isStruct then
+      emit "memcpy(&"; emit decl.binderName; emit ", "; emit fvarId; emit ".data + "; emit offset
+      emit ", sizeof("; emit decl.binderName; emitLn "));"
+    else
+      withEmitAssignment do
+        emitCApp2 decl.type.sprojOpName fvarId (offsetExpression n offset)
 
   emitLeanFunReference (ty : Expr) (f : Name) : EmitM Unit := do
     let env ← getEnv
@@ -683,12 +694,22 @@ where
         emit s!"lean_apply_{args.size}("; emit fvarId; emit ", "; emitArgs args; emit ")"
 
   emitBox (ty : Expr) (fvarId : FVarId) : EmitM Unit := do
-    withEmitAssignment do
-      emitCApp1 ty.boxOpName fvarId
+    if let some (_, ssize) := ty.struct? then
+      -- The boxed form is the constructor object the structure would otherwise be.
+      withEmitAssignment do emitCApp3 "lean_alloc_ctor" 0 0 ssize
+      emit "memcpy(lean_ctor_scalar_cptr("; emit decl.binderName; emit "), "; emit fvarId
+      emitLn s!".data, {ssize});"
+    else
+      withEmitAssignment do
+        emitCApp1 ty.boxOpName fvarId
 
   emitUnbox (fvarId : FVarId) : EmitM Unit := do
-    withEmitAssignment do
-      emitCApp1 decl.type.unboxOpName fvarId
+    if let some (_, ssize) := decl.type.struct? then
+      emit "memcpy("; emit decl.binderName; emit ".data, lean_ctor_scalar_cptr("; emit fvarId
+      emitLn s!"), {ssize});"
+    else
+      withEmitAssignment do
+        emitCApp1 decl.type.unboxOpName fvarId
 
   emitIsShared (fvarId : FVarId) : EmitM Unit := do
     withEmitAssignment do
@@ -849,8 +870,12 @@ where
     emitLn ";"
 
   emitSset (fvarId : FVarId) (i : Nat) (offset : Nat) (y : FVarId) (ty : Expr) : EmitM Unit := do
-    emitCApp3 ty.ssetOpName fvarId (offsetExpression i offset) y
-    emitLn ";"
+    if (← getType fvarId).isStruct then
+      emit "memcpy("; emit fvarId; emit ".data + "; emit offset; emit ", &"; emit y
+      emit ", sizeof("; emit y; emitLn "));"
+    else
+      emitCApp3 ty.ssetOpName fvarId (offsetExpression i offset) y
+      emitLn ";"
 
   isIf (cs : Cases .impure) : EmitM (Option (Nat × Code .impure × Code .impure)) := do
     if h : cs.alts.size = 2 then
@@ -994,7 +1019,11 @@ def emitDeclInit (decl : Decl .impure) (isBuiltin : Bool) : EmitM Unit := do
       withErrRet do
         emitCName initFn; emit "()"
       emitCName decl.name
-      if decl.type.isScalar then
+      if let some (_, ssize) := decl.type.struct? then
+        emitLn ";"
+        emit "memcpy("; emitCName decl.name
+        emitLn s!".data, lean_ctor_scalar_cptr(lean_io_result_get_value(res)), {ssize});"
+      else if decl.type.isScalar then
         emitLn <| " = " ++ decl.type.unboxOpName ++ "(lean_io_result_get_value(res));"
       else
         emitLn " = lean_io_result_get_value(res);"
@@ -1158,8 +1187,38 @@ def emitFileFooter : EmitM Unit :=
    "#endif"
   ]
 
+/-- The scalar sizes of the `[unboxed_struct]` types in the declarations this module emits or calls. -/
+partial def structSizes : EmitM (Array Nat) := do
+  let mut sizes : Std.HashSet Nat := {}
+  let add (sizes : Std.HashSet Nat) (type : Expr) : Std.HashSet Nat :=
+    match type.struct? with
+    | some (_, ssize) => sizes.insert ssize
+    | none => sizes
+  for sig in (← getOtherModuleDecls) do
+    sizes := sig.params.foldl (fun acc p => add acc p.type) (add sizes sig.type)
+  for decl in (← getLocalDecls) do
+    sizes := decl.params.foldl (fun acc p => add acc p.type) (add sizes decl.type)
+    if let .code code := decl.value then
+      sizes := go add sizes code
+  return sizes.toArray.qsort (· < ·)
+where
+  go (add : Std.HashSet Nat → Expr → Std.HashSet Nat) (sizes : Std.HashSet Nat) :
+      Code .impure → Std.HashSet Nat
+    | .let decl k => go add (add sizes decl.type) k
+    | .jp decl k => go add (go add (decl.params.foldl (fun acc p => add acc p.type) sizes) decl.value) k
+    | .cases cs => cs.alts.foldl (fun acc alt => go add acc alt.getCode) sizes
+    | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+    | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. => go add sizes k
+    | .return .. | .jmp .. | .unreach .. => sizes
+
+/-- A C struct for each `[unboxed_struct]` scalar size: the fields' bytes, aligned like a pointer. -/
+def emitStructTypedefs : EmitM Unit := do
+  for ssize in ← structSizes do
+    emitLn s!"typedef struct \{ _Alignas(8) uint8_t data[{ssize}]; } lean_sstruct_{ssize};"
+
 def main : EmitM Unit := do
   emitFileHeader
+  emitStructTypedefs
   emitFnDecls
   emitFns
   if (← getEnv).header.isModule then

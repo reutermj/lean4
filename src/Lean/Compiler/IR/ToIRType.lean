@@ -14,6 +14,8 @@ public section
 namespace Lean
 namespace IR
 
+open Lean.Compiler.LCNF.ImpureType
+
 open Lean.Compiler
 
 def nameToIRType (n : Name) : IRType :=
@@ -46,7 +48,8 @@ def toIRType (type : Lean.Expr) : IRType :=
   | LCNF.ImpureType.tobject => .tobject
   | LCNF.ImpureType.tagged => .tagged
   | LCNF.ImpureType.void => .void
-  | _ => unreachable!
+  -- The interpreter keeps an `[unboxed_struct]` as the constructor object it boxes to.
+  | type => if type.isStruct then .object else unreachable!
 
 end IR
 end Lean

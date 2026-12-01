@@ -13,6 +13,8 @@ public section
 
 namespace Lean.IR
 
+open Lean.Compiler.LCNF.ImpureType
+
 open Lean.Compiler (LCNF.Alt LCNF.Arg LCNF.Code LCNF.Decl LCNF.DeclValue LCNF.LCtx LCNF.LetDecl
   LCNF.LetValue LCNF.LitValue LCNF.Param LCNF.FVarSubst LCNF.MonadFVarSubst
   LCNF.MonadFVarSubstState LCNF.addSubst LCNF.normLetValue LCNF.normFVar LCNF.getType LCNF.CtorInfo)
@@ -47,6 +49,24 @@ def bindJoinPoint (fvarId : FVarId) : M JoinPointId := do
     let joinPointId := { idx := s.nextJpId }
     ⟨joinPointId, { s with joinPoints := s.joinPoints.insertIfNew fvarId joinPointId,
                            nextJpId := s.nextJpId + 1 }⟩
+
+def freshVar : M VarId := do
+  modifyGet fun s => ⟨{ idx := s.nextVarId }, { s with nextVarId := s.nextVarId + 1 }⟩
+
+/--
+Copies the scalar bytes of the `[unboxed_struct]` object `src` of `ssize` bytes into a new object
+`dst`. The interpreter represents struct values as objects without reference counts, so boxing and
+unboxing copy rather than share.
+-/
+def copyStruct (dst src : VarId) (typeName : Name) (ssize : Nat) (k : FnBody) : M FnBody := do
+  let words := ssize / 8
+  let chunks := (List.range words).map (fun i => (8 * i, IRType.uint64)) ++
+    (List.range (ssize % 8)).map (fun i => (8 * words + i, IRType.uint8))
+  let mut body := k
+  for (off, ty) in chunks.reverse do
+    let t ← freshVar
+    body := .vdecl t ty (.sproj 0 off src) (.sset dst 0 off t ty body)
+  return .vdecl dst .object (.ctor ⟨typeName, 0, 0, 0, ssize⟩ #[]) body
 
 def bindErased (fvarId : FVarId) : M Unit := do
   modify fun s => { s with vars := s.vars.insertIfNew fvarId .erased }
@@ -162,10 +182,18 @@ partial def lowerLet (decl : LCNF.LetDecl .impure) (k : LCNF.Code .impure) : M F
       continueLet (.reuse var (lowerCtorInfo i) updateHeader irArgs)
   | .box ty var =>
     withGetFVarValue var fun var => do
-      continueLet (.box (toIRType ty) var)
+      if let some (typeName, ssize) := ty.struct? then
+        let dst ← bindVar decl.fvarId
+        copyStruct dst var typeName ssize (← lowerCode k)
+      else
+        continueLet (.box (toIRType ty) var)
   | .unbox var =>
     withGetFVarValue var fun var => do
-      continueLet (.unbox var)
+      if let some (typeName, ssize) := decl.type.struct? then
+        let dst ← bindVar decl.fvarId
+        copyStruct dst var typeName ssize (← lowerCode k)
+      else
+        continueLet (.unbox var)
   | .isShared var =>
     withGetFVarValue var fun var => do
       continueLet (.isShared var)
