@@ -9,4 +9,5 @@ closure: 45 2
 option: (some 9)
 pair: 2 3
 io: 10
+loop: 4 4 14
 match: 30 31

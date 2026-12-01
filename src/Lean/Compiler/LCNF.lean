@@ -42,6 +42,7 @@ public import Lean.Compiler.LCNF.MonadScope
 public import Lean.Compiler.LCNF.Closure
 public import Lean.Compiler.LCNF.LambdaLifting
 public import Lean.Compiler.LCNF.ReduceArity
+public import Lean.Compiler.LCNF.FlattenParams
 public import Lean.Compiler.LCNF.Probing
 public import Lean.Compiler.LCNF.Irrelevant
 public import Lean.Compiler.LCNF.SplitSCC

@@ -33,6 +33,18 @@ def fib (n : Nat) : W2 := Id.run do
 
 @[noinline] def ioMk (x : UInt64) : IO W2 := return mk x
 
+/-- A loop whose state tuple holds the struct and two counters: the tuple is flattened into the
+loop's parameters, so the struct is never boxed between iterations. -/
+def walk (n : Nat) : W2 × UInt64 := Id.run do
+  let mut w : W2 := ⟨1, 0⟩
+  let mut steps : UInt64 := 0
+  let mut i := 0
+  while i < n do
+    w := ⟨w.b + 1, w.a⟩
+    steps := steps + 2
+    i := i + 1
+  return (w, steps)
+
 def main : IO Unit := do
   let w := swap (mk 5)
   IO.println s!"swap: {w.a} {w.b}"
@@ -53,5 +65,7 @@ def main : IO Unit := do
   IO.println s!"pair: {p.a} {q.a}"
   let v ← ioMk 9
   IO.println s!"io: {v.b}"
+  let (wl, st) := walk 7
+  IO.println s!"loop: {wl.a} {wl.b} {st}"
   match mk 30 with
   | ⟨a, b⟩ => IO.println s!"match: {a} {b}"

@@ -1,0 +1,181 @@
+/-
+Copyright (c) 2026 Lean FRO, LLC. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+-/
+module
+
+prelude
+public import Lean.Compiler.LCNF.Internalize
+public import Lean.Compiler.LCNF.PassManager
+import Lean.Compiler.LCNF.MonoTypes
+import Lean.Compiler.LCNF.BaseTypes
+
+public section
+
+namespace Lean.Compiler.LCNF
+/-!
+# Flattening structure parameters of recursive functions
+
+A loop compiles to a recursive function whose state is a tuple: a structure it only takes apart and
+rebuilds for its next iteration.
+```
+def loop (n : UInt64) (a : Prod Body UInt64) : Prod Body UInt64 :=
+  cases a | Prod.mk fst snd =>
+    ...
+    let _x.6 := Prod.mk ◾ ◾ _x.3 _x.5
+    let _x.7 := loop n _x.6
+```
+Every iteration allocates the tuple, and a field that would otherwise be passed by value, such as a
+scalar or an `[unboxed_struct]`, is boxed into it. When a recursive function uses such a parameter
+only through `cases` and projections, this pass gives it a worker taking the fields instead:
+```
+def loop._flat (n : UInt64) (fst : Body) (snd : UInt64) : Prod Body UInt64 :=
+  let a := Prod.mk ◾ ◾ fst snd
+  cases a | Prod.mk fst snd => ...
+    let _x.7 := loop._flat n (proj[0] _x.6) (proj[1] _x.6)
+
+def loop (n : UInt64) (a : Prod Body UInt64) : Prod Body UInt64 :=
+  loop._flat n (proj[0] a) (proj[1] a)   -- inlined at its uses
+```
+The next `simp` resolves the `cases` and projections of the constructors, after which the tuples are
+dead: the fields travel from iteration to iteration in their own representation.
+-/
+
+namespace FlattenParams
+
+/-- The structure a parameter of this type would be flattened into: its constructor and fields'
+types, if it is a non-recursive structure that is not already represented by one of its fields. -/
+def structFields? (type : Expr) : CoreM (Option (Name × Nat × Array Expr)) := do
+  let .const typeName _ := type.getAppFn | return none
+  let some (.inductInfo { ctors := [ctorName], isRec := false, numIndices := 0, numParams, .. }) :=
+    (← getEnv).find? typeName | return none
+  if (← hasTrivialStructure? typeName).isSome then return none
+  let args := type.getAppArgs
+  unless args.size == numParams do return none
+  -- A constructor's type can mention constants this module cannot see (with the module system,
+  -- ones imported only privately); such a structure is left alone.
+  let some fieldTypes ← (try
+      let ctorType ← getOtherDeclBaseType ctorName []
+      some <$> (getParamTypes (← instantiateForall ctorType args)).mapM toMonoType
+    catch _ => pure none) | return none
+  if fieldTypes.isEmpty then return none
+  return some (ctorName, numParams, fieldTypes)
+
+/--
+Whether `x` occurs in `code` only as the discriminant of a `cases`, as the structure of a
+projection, or as an argument of a call to `self` (which the worker rewrites), and whether `code`
+calls `self` at all.
+-/
+partial def onlyTakenApart (self : Name) (x : FVarId) (code : Code .pure) : StateT Bool CompilerM Bool := do
+  let argOk (arg : Arg .pure) : Bool := match arg with
+    | .fvar y => y != x
+    | _ => true
+  match code with
+  | .let decl k =>
+    let ok ← match decl.value with
+      | .proj _ _ _ => pure true
+      | .const n _ args =>
+        if n == self then set true; pure true
+        else pure (args.all argOk)
+      | .fvar f args => pure (f != x && args.all argOk)
+      | .erased | .lit .. => pure true
+    if ok then onlyTakenApart self x k else return false
+  | .jp decl k | .fun decl k =>
+    return (← onlyTakenApart self x decl.value) && (← onlyTakenApart self x k)
+  | .cases c => c.alts.allM fun alt => onlyTakenApart self x alt.getCode
+  | .jmp _ args => return args.all argOk
+  | .return y => return y != x
+  | .unreach _ => return true
+
+structure Context where
+  self : Name
+  worker : Name
+  /-- The index of the flattened parameter, its structure and its fields' types. -/
+  idx : Nat
+  typeName : Name
+  fieldTypes : Array Expr
+
+abbrev FlattenM := ReaderT Context CompilerM
+
+/-- Projects the fields of `arg`, a value of the flattened structure, into new `let`s. -/
+def projectFields (arg : Arg .pure) : FlattenM (Array (LetDecl .pure) × Array (Arg .pure)) := do
+  let ctx ← read
+  match arg with
+  | .fvar y =>
+    let decls ← ctx.fieldTypes.mapIdxM fun i ty => mkLetDecl `_flat ty (.proj ctx.typeName i y)
+    return (decls, decls.map (Arg.fvar ·.fvarId))
+  | _ => return (#[], ctx.fieldTypes.map fun _ => .erased)
+
+/-- Rewrites full calls to `self` into calls to the worker, passing the fields. -/
+partial def rewrite (code : Code .pure) : FlattenM (Code .pure) := do
+  let ctx ← read
+  match code with
+  | .let decl k =>
+    let .const n _ args := decl.value | return code.updateLet! decl (← rewrite k)
+    unless n == ctx.self && ctx.idx < args.size do return code.updateLet! decl (← rewrite k)
+    let (projs, fields) ← projectFields args[ctx.idx]!
+    let args := args[*...ctx.idx].toArray ++ fields ++ args[ctx.idx + 1...*].toArray
+    let decl ← decl.updateValue (.const ctx.worker [] args)
+    return projs.foldr (init := code.updateLet! decl (← rewrite k)) fun p c => .let p c
+  | .fun decl k | .jp decl k =>
+    let decl ← decl.updateValue (← rewrite decl.value)
+    return code.updateFun! decl (← rewrite k)
+  | .cases c =>
+    let alts ← c.alts.mapMonoM fun alt => return alt.updateCode (← rewrite alt.getCode)
+    return code.updateAlts! alts
+  | .unreach .. | .jmp .. | .return .. => return code
+
+end FlattenParams
+
+open FlattenParams Internalize
+
+def Decl.flattenParams (decl : Decl .pure) : CompilerM (Array (Decl .pure)) := do
+  let .code code := decl.value | return #[decl]
+  -- The first parameter that qualifies; a further one is flattened when the pass runs again.
+  for h : idx in *...decl.params.size do
+    let p := decl.params[idx]
+    let some (ctorName, numParams, fieldTypes) ← structFields? p.type | continue
+    let (ok, recursive) ← (onlyTakenApart decl.name p.fvarId code).run false
+    unless ok && recursive do continue
+    let .const typeName _ := p.type.getAppFn | continue
+    let worker := decl.name ++ `_flat
+    trace[Compiler.flattenParams] "{decl.name}: flattening {p.binderName}"
+    let ctx := { self := decl.name, worker, idx, typeName, fieldTypes }
+    -- The worker: the fields as parameters, the structure rebuilt from them at entry.
+    let fieldParams ← fieldTypes.mapIdxM fun i ty => mkParam (p.binderName.appendIndexAfter i) ty false
+    let rebuilt : LetDecl .pure := ⟨p.fvarId, p.binderName, p.type,
+      .const ctorName [] ((Array.replicate numParams .erased) ++ fieldParams.map (·.toArg))⟩
+    modifyLCtx fun lctx => lctx.addLetDecl rebuilt
+    let body ← (rewrite code).run ctx
+    let params := decl.params[*...idx].toArray ++ fieldParams ++ decl.params[idx + 1...*].toArray
+    let type ← mkForallParams params (← code.inferType)
+    let workerDecl := { decl with name := worker, levelParams := [], type, params,
+                                  value := .code (.let rebuilt body) }
+    workerDecl.saveMono
+    -- The wrapper: the original signature, projecting the fields for the worker.
+    let wrapper : InternalizeM .pure (Decl .pure) := do
+      let params ← decl.params.mapM internalizeParam
+      let (projs, fields) ← (projectFields params[idx]!.toArg).run ctx
+      let args := (params[*...idx].toArray.map (·.toArg)) ++ fields ++
+        (params[idx + 1...*].toArray.map (·.toArg))
+      let call ← mkAuxLetDecl (.const worker [] args)
+      let body := projs.foldr (init := .let call (.return call.fvarId)) fun d c => .let d c
+      let decl := { decl with params, value := .code body, inlineAttr? := some .inline,
+                              recursive := false }
+      decl.saveMono
+      return decl
+    let wrapperDecl ← wrapper |>.run' {}
+    return #[workerDecl, wrapperDecl]
+  return #[decl]
+
+def flattenParams : Pass where
+  phase := .mono
+  phaseOut := .mono
+  name := `flattenParams
+  run := fun decls => do
+    decls.foldlM (init := #[]) fun decls decl => return decls ++ (← decl.flattenParams)
+
+builtin_initialize
+  registerTraceClass `Compiler.flattenParams (inherited := true)
+
+end Lean.Compiler.LCNF
