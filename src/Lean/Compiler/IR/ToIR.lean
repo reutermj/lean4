@@ -215,7 +215,15 @@ partial def lowerLet (decl : LCNF.LetDecl .impure) (k : LCNF.Code .impure) : M F
         return ← projStructField dst var typeName offset ssize (← lowerCode k)
       continueLet (.sproj i offset var)
   | .ctor info args _ => continueLet (.ctor (lowerCtorInfo info) (← args.mapM lowerArg))
-  | .fap fn args => continueLet (.fap fn (← args.mapM lowerArg))
+  | .fap fn args =>
+    if args.isEmpty then
+      if let some (typeName, ssize) := decl.type.struct? then
+        -- The interpreter caches a constant's object and frees it once; a struct value, which
+        -- nothing counts references to, is a copy of it, as boxing and projecting copy.
+        let shared ← freshVar
+        let dst ← bindVar decl.fvarId
+        return .vdecl shared .object (.fap fn #[]) (← copyValue dst shared typeName ssize (← lowerCode k))
+    continueLet (.fap fn (← args.mapM lowerArg))
   | .pap fn args => continueLet (.pap fn (← args.mapM lowerArg))
   | .fvar fvarId args =>
     withGetFVarValue fvarId fun id => do

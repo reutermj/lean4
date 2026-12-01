@@ -133,6 +133,11 @@ structure Context where
   those the caller still uses after the call, which the callee may write in place.
   -/
   refCopies : Std.HashSet (FVarId × FVarId) := {}
+  /--
+  Variables holding a struct-typed closed term (`planGlobalReads`): they name its global rather
+  than a copy of it, and are never written in place.
+  -/
+  globalReads : FVarIdHashSet := {}
 
 structure State where
   buf : String := ""
@@ -629,6 +634,29 @@ partial def collectJumps (code : Code .impure) (acc : FVarIdMap (Array (Array (A
   | .return .. | .unreach .. => acc
 
 /--
+The variables bound to a struct-typed closed term in `code`. Each names the term's global, as C reads
+a `static const` table where it is: a copy would cost a copy of the whole value on every read, for
+a table read in a loop on every iteration.
+-/
+partial def planGlobalReads (code : Code .impure) : EmitM FVarIdHashSet :=
+  go code {}
+where
+  go (code : Code .impure) (acc : FVarIdHashSet) : EmitM FVarIdHashSet := do
+    match code with
+    | .let decl k =>
+      let acc ← match decl.value with
+        | .fap f #[] =>
+          if decl.type.isStruct && isClosedTermName (← getEnv) f then pure (acc.insert decl.fvarId)
+          else pure acc
+        | _ => pure acc
+      go k acc
+    | .jp decl k => go k (← go decl.value acc)
+    | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+    | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => go k acc
+    | .cases c => c.alts.foldlM (init := acc) fun acc alt => go alt.getCode acc
+    | .return .. | .jmp .. | .unreach .. => return acc
+
+/--
 The element writes `x := uarrSet* s n i v` on an `[unboxed_array]` value `s` that nothing reads
 afterwards, neither the code after it nor a join point it may jump to: they are done on `s`
 itself, which `x` then names. Otherwise each write would copy the whole array, as C would for
@@ -672,7 +700,8 @@ where
       if let .fap (.str `Lean.Compiler f) args := decl.value then
         if f.startsWith "uarrSet" then
           if let some (Arg.fvar src) := args[1]? then
-            if (← getType src).isStruct && !(usedFrom jps k).contains src then
+            if (← getType src).isStruct && !(usedFrom jps k).contains src &&
+                !(← read).globalReads.contains src then
               let name ← getBinderName src
               modifyLCtx fun lctx => lctx.addLetDecl { decl with binderName := name }
               acc := acc.insert decl.fvarId
@@ -708,7 +737,8 @@ where
               if isByRef p.type then
                 if let .fvar x := a then
                   let name ← getBinderName x
-                  if usedNames.contains name || passed.contains name then
+                  if usedNames.contains name || passed.contains name ||
+                      (← read).globalReads.contains x then
                     acc := acc.insert (decl.fvarId, x)
                   passed := passed.insert name
       go k jps acc
@@ -726,7 +756,7 @@ where
     | .let decl k =>
       if ← isTailCall code then
         return didChange
-      else if (← read).inPlace.contains decl.fvarId then
+      else if (← read).inPlace.contains decl.fvarId || (← read).globalReads.contains decl.fvarId then
         go k didChange
       else
         declareVar decl.binderName decl.type
@@ -847,6 +877,12 @@ where
       emitCName f
 
   emitFap (fn : Name) (args : Array (Arg .impure)) : EmitM Unit := do
+    if (← read).globalReads.contains decl.fvarId then
+      let cname ← toCName fn
+      emit s!"lean_struct_once(&{cname}, &{toOnceTokenName cname}, {← toCInitName fn}_into);"
+      emitLn ""
+      emit "#define "; emit decl.binderName; emitLn s!" ({cname})"
+      return
     -- An element of an `[unboxed_array]` value, read or written in place.
     if isUnboxedArrayAccess fn then
       if let some (Arg.fvar s) := args[1]? then
@@ -1266,13 +1302,17 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       -- goto marker for tail recursion
       emitLn "_start:"
       withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps, retByRef := retRef }) do
-        let inPlace ← planInPlaceWrites code
-        withReader (fun ctx => { ctx with inPlace }) do
-          let refCopies ← planRefCopies code
-          withReader (fun ctx => { ctx with refCopies }) do
-            emitCode code
+        let globalReads ← planGlobalReads code
+        withReader (fun ctx => { ctx with globalReads }) do
+          let inPlace ← planInPlaceWrites code
+          withReader (fun ctx => { ctx with inPlace }) do
+            let refCopies ← planRefCopies code
+            withReader (fun ctx => { ctx with refCopies }) do
+              emitCode code
     for p in refParams do
       emit "#undef "; emit p.binderName; emitLn ""
+    for x in (← planGlobalReads code).toList do
+      emit "#undef "; emit (← getBinderName x); emitLn ""
     if ps.isEmpty && decl.type.isStruct && isClosedTermName env decl.name then
       -- `lean_struct_once` initializes a value of any size through a pointer to it.
       let initName ← toCInitName decl.name

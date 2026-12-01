@@ -47,6 +47,19 @@ the value (polymorphic code, the interpreter) copies the bytes. -/
     i := i + 1
   return a
 
+/-- A constant table, a global: read in place, and copied before a write, which must not change it. -/
+def table : U64x4 := ⟨#[3, 1, 4, 1], rfl⟩
+
+@[noinline] def lookup (n : UInt32) : UInt64 := Id.run do
+  let mut acc : UInt64 := 0
+  let mut i : UInt32 := 0
+  while i < n do
+    acc := acc + table.get (i % 4)
+    i := i + 1
+  return acc
+
+@[noinline] def bump (k : UInt64) : U64x4 := table.set 0 k
+
 def main : IO Unit := do
   let a := fill 5
   IO.println s!"fill: {a.data}"
@@ -58,3 +71,4 @@ def main : IO Unit := do
   IO.println s!"float32: {f.data[2]!} {f.data.size}"
   let c := bytes 7
   IO.println s!"bytes: {c.get 1} {c.get 37} {c.get 299} {c.data.foldl (fun s x => s + x.toNat) 0}"
+  IO.println s!"table: {lookup 10} {(bump 7).data} {(bump 8).data} {table.data}"

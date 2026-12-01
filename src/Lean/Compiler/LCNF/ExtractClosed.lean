@@ -174,12 +174,13 @@ def isFloatOfBits (v : LetValue .pure) : Bool :=
 
 /--
 Whether `v`, of a struct type, is cheaper to compute in place than to read from a global: a
-constructor application or a projection is a few stores or a copy, but a call may run a loop, and
-an `[unboxed_array]` is built by copying an `Array`.
+constructor application is a few stores, but a call may run a loop, and an `[unboxed_array]` is
+built by copying an `Array`. A projection of a closed value is a global of its own, so that reading
+it does not copy the whole value it is part of.
 -/
 def isCheapStructValue (v : LetValue .pure) : CompilerM Bool := do
   match v with
-  | .proj .. | .fvar .. => return true
+  | .fvar .. => return true
   | .const name _ _ =>
     let some (.ctorInfo ctorVal) := (← getEnv).find? name | return false
     return (← unboxedArrayInfo? ctorVal.induct).isNone
