@@ -2718,6 +2718,19 @@ extern "C" LEAN_EXPORT obj_res lean_uarr_copy(b_obj_arg s, usize nbytes) {
     return r;
 }
 
+extern "C" LEAN_EXPORT obj_res lean_uarr_of_scalars(b_obj_arg src, usize off, usize nbytes) {
+    obj_res r = lean_alloc_sarray(1, nbytes, nbytes);
+    memcpy(lean_sarray_cptr(r), lean_ctor_scalar_cptr(src) + off, nbytes);
+    return r;
+}
+
+// Writes into `dst` in place: it is a struct value the interpreter is building, which nothing else
+// sees yet.
+extern "C" LEAN_EXPORT obj_res lean_uarr_write_scalars(b_obj_arg dst, usize off, b_obj_arg src, usize nbytes) {
+    memcpy(lean_ctor_scalar_cptr(dst) + off, lean_sarray_cptr(src), nbytes);
+    return lean_box(0);
+}
+
 #define LEAN_UARR_ACCESS(SUFFIX, T)                                                        \
 extern "C" LEAN_EXPORT T lean_uarr_get_##SUFFIX(b_obj_arg s, usize i) {                    \
     T v;                                                                                   \
@@ -2970,6 +2983,15 @@ extern "C" LEAN_EXPORT lean_object* lean_obj_once_cold(lean_object** loc, lean_o
     }
     unlock_simple_atomic(tok->lock);
     return *loc;
+}
+
+extern "C" LEAN_EXPORT void lean_struct_once_cold(void* loc, lean_once_cell_t* tok, void (*init)(void*)) {
+    lock_simple_atomic(tok->lock);
+    if (tok->state.load() != 1) {
+        init(loc);
+        tok->state.store(1);
+    }
+    unlock_simple_atomic(tok->lock);
 }
 
 extern "C" LEAN_EXPORT uint8_t lean_uint8_once_cold(uint8_t* loc, lean_once_cell_t* tok, uint8_t (*init)(void)) {

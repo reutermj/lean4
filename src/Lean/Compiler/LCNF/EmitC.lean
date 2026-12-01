@@ -490,6 +490,8 @@ where
   emitFnDeclClosed (decl : Decl .impure) (cppBaseName : String) : EmitM Unit := do
     emitLn s!"static lean_once_cell_t {toOnceTokenName cppBaseName} = LEAN_ONCE_CELL_INITIALIZER;"
     emitLn s!"static {decl.type.toCType} {cppBaseName};"
+    if decl.type.isStruct then
+      emitLn s!"static void {← toCInitName decl.name}_into(void*);"
 
   emitFnDeclStandard (sig : Signature .impure) (isExternal : Bool) : EmitM Unit := do
     let env ← getEnv
@@ -770,7 +772,10 @@ where
       let cnameRef := s!"&{cname}"
       let tokenRef := s!"&{toOnceTokenName cname}"
       let initName ← toCInitName f
-      emitCApp3 ty.closedTermReadOpName cnameRef tokenRef initName
+      if ty.isStruct then
+        emit s!"(lean_struct_once({cnameRef}, {tokenRef}, {initName}_into), {cname})"
+      else
+        emitCApp3 ty.closedTermReadOpName cnameRef tokenRef initName
     else
       emitCName f
 
@@ -1154,6 +1159,11 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
         let inPlace ← planInPlaceWrites code
         withReader (fun ctx => { ctx with inPlace }) do
           emitCode code
+    if ps.isEmpty && decl.type.isStruct && isClosedTermName env decl.name then
+      -- `lean_struct_once` initializes a value of any size through a pointer to it.
+      let initName ← toCInitName decl.name
+      emit "static void "; emit initName; emit "_into(void* out) { *("; emit decl.type.toCType
+      emit "*)out = "; emit initName; emitLn "(); }"
 
 def emitFns : EmitM Unit := do
   (← getLocalDecls).forM go

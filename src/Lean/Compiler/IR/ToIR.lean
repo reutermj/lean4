@@ -85,6 +85,32 @@ def copyValue (dst src : VarId) (typeName : Name) (ssize : Nat) (k : FnBody) : M
   if Lean.Compiler.LCNF.unboxedArrayAttr.hasTag (← Lean.getEnv) typeName then copyUnboxedArray dst src ssize k
   else copyStruct dst src typeName ssize k
 
+def isUnboxedArray (typeName : Name) : M Bool :=
+  return Lean.Compiler.LCNF.unboxedArrayAttr.hasTag (← Lean.getEnv) typeName
+
+/-- Lets binding `n` to the `USize` literal `v`, and `n`. -/
+def usizeLit (v : Nat) (k : VarId → M FnBody) : M FnBody := do
+  let n ← freshVar
+  return .vdecl n .usize (.lit (.num v)) (← k n)
+
+/--
+Copies the `ssize` bytes of the struct value `y` to offset `offset` of `dst`. An `[unboxed_array]`
+is a byte array object rather than a constructor object's scalars, so `uarrWriteScalars` copies it.
+-/
+def setStructField (dst y : VarId) (typeName : Name) (offset ssize : Nat) (k : FnBody) : M FnBody := do
+  unless ← isUnboxedArray typeName do return ← copyBytes dst y 0 offset ssize k
+  let u ← freshVar
+  usizeLit offset fun off => usizeLit ssize fun n =>
+    return .vdecl u .object
+      (.fap `Lean.Compiler.uarrWriteScalars #[.erased, .erased, .var dst, .var off, .var y, .var n]) k
+
+/-- A copy of the struct value at offset `offset` of `src`, as `copyStruct` or `uarrOfScalars`. -/
+def projStructField (dst src : VarId) (typeName : Name) (offset ssize : Nat) (k : FnBody) : M FnBody := do
+  unless ← isUnboxedArray typeName do return ← copyStruct dst src typeName ssize k (srcOff := offset)
+  usizeLit offset fun off => usizeLit ssize fun n =>
+    return .vdecl dst .object
+      (.fap `Lean.Compiler.uarrOfScalars #[.erased, .erased, .var src, .var off, .var n]) k
+
 def bindErased (fvarId : FVarId) : M Unit := do
   modify fun s => { s with vars := s.vars.insertIfNew fvarId .erased }
 
@@ -146,8 +172,8 @@ partial def lowerCode (c : LCNF.Code .impure) : M FnBody := do
   | .sset fvarId i offset y type k _ =>
     let .var y ← getFVarValue y | unreachable!
     let .var fvarId ← getFVarValue fvarId | unreachable!
-    if let some (_, ssize) := type.struct? then
-      return ← copyBytes fvarId y 0 offset ssize (← lowerCode k)
+    if let some (typeName, ssize) := type.struct? then
+      return ← setStructField fvarId y typeName offset ssize (← lowerCode k)
     return .sset fvarId i offset y (toIRType type) (← lowerCode k)
   | .uset fvarId i y k _ =>
     let .var y ← getFVarValue y | unreachable!
@@ -186,7 +212,7 @@ partial def lowerLet (decl : LCNF.LetDecl .impure) (k : LCNF.Code .impure) : M F
     withGetFVarValue var fun var => do
       if let some (typeName, ssize) := decl.type.struct? then
         let dst ← bindVar decl.fvarId
-        return ← copyStruct dst var typeName ssize (← lowerCode k) (srcOff := offset)
+        return ← projStructField dst var typeName offset ssize (← lowerCode k)
       continueLet (.sproj i offset var)
   | .ctor info args _ => continueLet (.ctor (lowerCtorInfo info) (← args.mapM lowerArg))
   | .fap fn args => continueLet (.fap fn (← args.mapM lowerArg))

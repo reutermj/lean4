@@ -9,6 +9,7 @@ public import Lean.Compiler.LCNF.Internalize
 public import Lean.Compiler.LCNF.PassManager
 import Lean.Compiler.LCNF.InferType
 import Lean.Compiler.LCNF.FlattenParams
+import Lean.Compiler.LCNF.ToImpureType
 import Lean.Compiler.ExportAttr
 
 public section
@@ -24,12 +25,13 @@ def loop (n : UInt64) (acc : UInt64) (i : UInt64) : Prod UInt64 UInt64 :=
   ... let r := Prod.mk ◾ ◾ acc i; return r ...
 ```
 The tuple and every scalar in it are heap objects. When a function's result is a structure whose
-fields are, through nested structures, all scalars, this pass gives the function a worker that
-returns those scalars in a `Lean.Compiler.UnboxedWords2` … `UnboxedWords8`, a value the code
-generator returns like a C struct, one scalar per word (or the scalar itself when there is one):
+fields are, through nested structures, all scalars or unboxed values (`[unboxed_struct]`,
+`[unboxed_array]`), this pass gives the function a worker that returns them in a
+`Lean.Compiler.UnboxedTuple2` … `UnboxedTuple8` of their types, a value the code generator returns
+like a C struct (or the value itself when there is one):
 ```
-def loop._ret (n : UInt64) (acc : UInt64) (i : UInt64) : Lean.Compiler.UnboxedWords2 :=
-  ... let r := Lean.Compiler.UnboxedWords2.mk acc i; return r ...
+def loop._ret (n : UInt64) (acc : UInt64) (i : UInt64) : Lean.Compiler.UnboxedTuple2 UInt64 UInt64 :=
+  ... let r := Lean.Compiler.UnboxedTuple2.mk ◾ ◾ acc i; return r ...
 
 def loop (n acc i : UInt64) : Prod UInt64 UInt64 :=   -- inlined at its uses
   let r := loop._ret n acc i
@@ -41,6 +43,8 @@ position stay tail calls, so a loop stays a loop.
 -/
 
 namespace FlattenResult
+
+open ImpureType
 
 /-- A scalar field of the result: the projections leading to it and its type. -/
 structure Leaf where
@@ -66,7 +70,7 @@ def isScalarType (type : Expr) : Bool :=
 /-- The leaves of `type` and how to rebuild it, if every part of it is a scalar. -/
 partial def analyze (type : Expr) (path : List (Name × Nat)) :
     StateT (Array Leaf) CompilerM (Option Shape) := do
-  if isScalarType type then
+  if isScalarType type || (← toImpureType type).isStruct then
     let idx := (← get).size
     modify (·.push { path, type })
     return some (.leaf idx)
@@ -95,53 +99,17 @@ structure Context where
   leaves : Array Leaf
   shape : Shape
 
-/-- The words a result of `k` scalars is returned in: the scalar itself if there is one. -/
-def wordsName (k : Nat) : Name := `Lean.Compiler ++ Name.mkSimple s!"UnboxedWords{k}"
+/-- The tuple a result of `k` values is returned in. -/
+def tupleName (k : Nat) : Name := `Lean.Compiler ++ Name.mkSimple s!"UnboxedTuple{k}"
 
 def Context.single (ctx : Context) : Bool := ctx.leaves.size == 1
 
+/-- The type the worker returns: the value itself if there is one, else a tuple of them. -/
 def Context.auxType (ctx : Context) : Expr :=
-  if ctx.single then ctx.leaves[0]!.type else .const (wordsName ctx.leaves.size) []
+  if ctx.single then ctx.leaves[0]!.type
+  else mkAppN (.const (tupleName ctx.leaves.size) []) (ctx.leaves.map (·.type))
 
-/-- Lets turning the scalar `x` of type `type` into a word, and the word. -/
-def toWord (x : FVarId) (type : Expr) : CompilerM (Array (LetDecl .pure) × FVarId) := do
-  let u64 := mkConst ``UInt64
-  let conv (f : Name) (arg : FVarId) (ty : Expr) : CompilerM (LetDecl .pure) :=
-    mkLetDecl `_w ty (.const f [] #[.fvar arg])
-  match type with
-  | .const ``UInt64 _ => return (#[], x)
-  | .const ``UInt8 _ => let d ← conv ``UInt8.toUInt64 x u64; return (#[d], d.fvarId)
-  | .const ``UInt16 _ => let d ← conv ``UInt16.toUInt64 x u64; return (#[d], d.fvarId)
-  | .const ``UInt32 _ => let d ← conv ``UInt32.toUInt64 x u64; return (#[d], d.fvarId)
-  | .const ``Bool _ => let d ← conv ``Bool.toUInt64 x u64; return (#[d], d.fvarId)
-  | .const ``Float _ => let d ← conv ``Float.toBits x u64; return (#[d], d.fvarId)
-  | .const ``Float32 _ =>
-    let b ← conv ``Float32.toBits x (mkConst ``UInt32)
-    let d ← conv ``UInt32.toUInt64 b.fvarId u64
-    return (#[b, d], d.fvarId)
-  | _ => throwError "FlattenResult: unexpected scalar type {type}"
-
-/-- Lets turning the word `w` back into a scalar of type `type`, and the scalar. -/
-def ofWord (w : FVarId) (type : Expr) : CompilerM (Array (LetDecl .pure) × FVarId) := do
-  let conv (f : Name) (arg : FVarId) (ty : Expr) : CompilerM (LetDecl .pure) :=
-    mkLetDecl `_s ty (.const f [] #[.fvar arg])
-  match type with
-  | .const ``UInt64 _ => return (#[], w)
-  | .const ``UInt8 _ => let d ← conv ``UInt64.toUInt8 w type; return (#[d], d.fvarId)
-  | .const ``UInt16 _ => let d ← conv ``UInt64.toUInt16 w type; return (#[d], d.fvarId)
-  | .const ``UInt32 _ => let d ← conv ``UInt64.toUInt32 w type; return (#[d], d.fvarId)
-  | .const ``Bool _ =>
-    let one ← mkLetDecl `_s (mkConst ``UInt64) (.lit (.uint64 1))
-    let d ← mkLetDecl `_s type (.const ``UInt64.decEq [] #[.fvar w, .fvar one.fvarId])
-    return (#[one, d], d.fvarId)
-  | .const ``Float _ => let d ← conv ``Float.ofBits w type; return (#[d], d.fvarId)
-  | .const ``Float32 _ =>
-    let b ← conv ``UInt64.toUInt32 w (mkConst ``UInt32)
-    let d ← conv ``Float32.ofBits b.fvarId type
-    return (#[b, d], d.fvarId)
-  | _ => throwError "FlattenResult: unexpected scalar type {type}"
-
-/-- Lets that build a value of shape `shape` from the leaves in `leafVars`; the value's variable. -/
+/-- Lets building a value of shape `shape` from the leaves in `leafVars`; the value's variable. -/
 partial def build (shape : Shape) (type : Expr) (leafVars : Array FVarId) :
     StateT (Array (LetDecl .pure)) CompilerM (Arg .pure) := do
   match shape with
@@ -163,7 +131,7 @@ partial def build (shape : Shape) (type : Expr) (leafVars : Array FVarId) :
     modify (·.push d)
     return .fvar d.fvarId
 
-/-- Lets turning `r`, a value of the unboxed result, back into the result `x : type`. -/
+/-- Lets turning `r`, the worker's result, back into the result `x : type`. -/
 def rebuild (ctx : Context) (r : FVarId) (type : Expr) : CompilerM (Array (LetDecl .pure) × Arg .pure) := do
   let mut lets := #[]
   let mut vars := #[]
@@ -171,16 +139,15 @@ def rebuild (ctx : Context) (r : FVarId) (type : Expr) : CompilerM (Array (LetDe
     vars := #[r]
   else
     for h : i in *...ctx.leaves.size do
-      let w ← mkLetDecl `_w (mkConst ``UInt64) (.proj (wordsName ctx.leaves.size) i r)
-      let (convs, v) ← ofWord w.fvarId ctx.leaves[i].type
-      lets := (lets.push w) ++ convs
-      vars := vars.push v
+      let v ← mkLetDecl `_v ctx.leaves[i].type (.proj (tupleName ctx.leaves.size) i r)
+      lets := lets.push v
+      vars := vars.push v.fvarId
   let (arg, built) ← (build ctx.shape type vars).run #[]
   return (lets ++ built, arg)
 
-/-- Lets packing the result `x` into the unboxed result, and the packed variable. -/
+/-- Lets packing the result `x` into the worker's result, and the packed variable. -/
 def pack (ctx : Context) (x : FVarId) : CompilerM (Array (LetDecl .pure) × FVarId) := do
-  -- Each leaf's projections from the outside in, sharing common prees.
+  -- Each leaf's projections from the outside in, sharing common prefixes.
   let mut cache : Std.HashMap (List (Name × Nat)) FVarId := {}
   let mut decls := #[]
   let mut vars := #[]
@@ -199,13 +166,9 @@ def pack (ctx : Context) (x : FVarId) : CompilerM (Array (LetDecl .pure) × FVar
         cur := d.fvarId
     vars := vars.push cur
   if ctx.single then return (decls, vars[0]!)
-  let mut words := #[]
-  for (v, leaf) in vars.zip ctx.leaves do
-    let (convs, w) ← toWord v leaf.type
-    decls := decls ++ convs
-    words := words.push w
+  let k := ctx.leaves.size
   let packed ← mkLetDecl `_r ctx.auxType
-    (.const (wordsName ctx.leaves.size ++ `mk) [] (words.map (.fvar ·)))
+    (.const (tupleName k ++ `mk) [] (Array.replicate k .erased ++ vars.map (.fvar ·)))
   return (decls.push packed, packed.fvarId)
 
 def prependLets (decls : Array (LetDecl .pure)) (k : Code .pure) : Code .pure :=
@@ -248,20 +211,13 @@ open FlattenResult Internalize
 
 /-- The declarations returning `leaves` unboxed uses. -/
 def neededConsts (leaves : Array Leaf) : List Name :=
-  if leaves.size == 1 then [] else
-  let words := wordsName leaves.size
-  words :: (words ++ `mk) :: leaves.toList.flatMap fun leaf => match leaf.type with
-    | .const ``UInt8 _ => [``UInt8.toUInt64, ``UInt64.toUInt8]
-    | .const ``UInt16 _ => [``UInt16.toUInt64, ``UInt64.toUInt16]
-    | .const ``UInt32 _ => [``UInt32.toUInt64, ``UInt64.toUInt32]
-    | .const ``Bool _ => [``Bool.toUInt64, ``UInt64.decEq]
-    | .const ``Float _ => [``Float.toBits, ``Float.ofBits]
-    | .const ``Float32 _ => [``Float32.toBits, ``Float32.ofBits, ``UInt32.toUInt64, ``UInt64.toUInt32]
-    | _ => []
+  if leaves.size == 1 then [] else [tupleName leaves.size, tupleName leaves.size ++ `mk]
 
-/-- Results of up to this many scalars are returned unboxed, one per word: the largest of the
-`Lean.Compiler.UnboxedWords` structures. -/
+/-- Results of up to this many values are returned unboxed: the largest `Lean.Compiler.UnboxedTuple`. -/
 def maxUnboxedResultLeaves : Nat := 8
+
+/-- `LEAN_MAX_CTOR_SCALARS_SIZE`. -/
+def maxUnboxedTupleBytes : Nat := 1023
 
 def Decl.flattenResult (decl : Decl .pure) : CompilerM (Array (Decl .pure)) := do
   let .code code := decl.value | return #[decl]
@@ -276,7 +232,12 @@ def Decl.flattenResult (decl : Decl .pure) : CompilerM (Array (Decl .pure)) := d
   if leaves.isEmpty || leaves.size > maxUnboxedResultLeaves then return #[decl]
   -- Early in `Init`, the words or the conversions to and from them may not be declared yet.
   unless (neededConsts leaves).all (← getEnv).contains do return #[decl]
-  trace[Compiler.flattenResult] "{decl.name}: returning {leaves.size} scalars unboxed"
+  -- A tuple is boxed, and kept by the interpreter, as a constructor object, whose scalars the
+  -- runtime limits to `LEAN_MAX_CTOR_SCALARS_SIZE` bytes.
+  if leaves.size > 1 then
+    let some (_, size, _) ← unboxedTupleLayout (leaves.map (·.type)) | return #[decl]
+    if size > maxUnboxedTupleBytes then return #[decl]
+  trace[Compiler.flattenResult] "{decl.name}: returning {leaves.size} values unboxed"
   let worker := decl.name ++ `_ret
   let ctx : FlattenResult.Context := { self := decl.name, arity := decl.params.size, worker, leaves, shape }
   let body ← rewrite ctx code

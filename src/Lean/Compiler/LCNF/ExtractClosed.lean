@@ -172,6 +172,19 @@ def isFloatOfBits (v : LetValue .pure) : Bool :=
   | .const ``Float.ofBits _ #[_] | .const ``Float32.ofBits _ #[_] => true
   | _ => false
 
+/--
+Whether `v`, of a struct type, is cheaper to compute in place than to read from a global: a
+constructor application or a projection is a few stores or a copy, but a call may run a loop, and
+an `[unboxed_array]` is built by copying an `Array`.
+-/
+def isCheapStructValue (v : LetValue .pure) : CompilerM Bool := do
+  match v with
+  | .proj .. | .fvar .. => return true
+  | .const name _ _ =>
+    let some (.ctorInfo ctorVal) := (← getEnv).find? name | return false
+    return (← unboxedArrayInfo? ctorVal.induct).isNone
+  | _ => return false
+
 mutual
 
 partial def visitCode (code : Code .pure) : M (Code .pure) := do
@@ -182,9 +195,10 @@ partial def visitCode (code : Code .pure) : M (Code .pure) := do
         let name ← performExtraction decl
         let decl ← decl.updateValue (.const name [] #[])
         return code.updateLet! decl (← visitCode k)
-      -- An `[unboxed_struct]` value is cheaper to build in place than to read from a global, and
-      -- so is a float from its bits, which the C compiler folds into a constant.
-      else if !(← toImpureType decl.type).isStruct && !isFloatOfBits decl.value &&
+      -- A struct built from its fields is cheaper to build in place than to read from a global,
+      -- and so is a float from its bits, which the C compiler folds into a constant.
+      else if !((← toImpureType decl.type).isStruct && (← isCheapStructValue decl.value)) &&
+          !isFloatOfBits decl.value &&
           (← shouldExtractLetValue true decl.value) then
         let name ← performExtraction decl
         let decl ← decl.updateValue (.const name [] #[])

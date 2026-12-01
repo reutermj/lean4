@@ -74,22 +74,6 @@ public def hasTrivialImpureStructure? (declName : Name) : CoreM (Option TrivialS
   Irrelevant.hasTrivialStructure? impureTrivialStructureInfoExt declName
 
 /--
-The number of words of `Lean.Compiler.UnboxedWords2` … `UnboxedWords8`, structures of `UInt64`s
-passed by value. They are recognized by name rather than by `[unboxed_struct]`, since `Init`, where
-they are declared, may be compiled by a compiler without it. (`UnboxedWords1` is a trivial
-structure, already represented by its word.)
--/
-def unboxedWords? (name : Name) : Option Nat :=
-  match name with
-  | .str (.str (.str .anonymous "Lean") "Compiler") s =>
-    if s.startsWith "UnboxedWords" then
-      match (s.drop "UnboxedWords".length).toNat? with
-      | some k => if 2 ≤ k && k ≤ 8 then some k else none
-      | none => none
-    else none
-  | _ => none
-
-/--
 IR representations that are fixed independently of the environment: builtin scalar types and the
 compiler's pseudo-constants (`lcErased`/`lcVoid`, which are not inductives). These never need to be
 persisted in `impureTypeExt`.
@@ -107,7 +91,7 @@ def builtinImpureType? : Name → Option Expr
   -- but it has the same runtime representation as `Nat` and thus needs to be special-cased here.
   | ``Int => some ImpureType.tobject
   | ``lcVoid => some ImpureType.void
-  | name => (unboxedWords? name).map fun k => ImpureType.struct name (8 * k) 8
+  | _ => none
 
 /--
 Returns the IR (impure) type representation of `name`. Requires `compileDecls` to have been run for
@@ -125,6 +109,50 @@ def isAnyProducingType (type : Expr) : Bool :=
   | .const ``lcAny _ => true
   | .forallE _ _ b _ => isAnyProducingType b
   | _ => false
+
+/-- The C size and alignment of a field of an `[unboxed_struct]`: a scalar, or another
+`[unboxed_struct]`, which is laid out inline. -/
+def unboxedFieldLayout? (type : Expr) : Option (Nat × Nat) :=
+  match type.struct?, type.cAlign? with
+  | some (_, size), some align => some (size, align)
+  | none, some align => some (align, align)
+  | _, _ => none
+
+/--
+The number of fields of `Lean.Compiler.UnboxedTuple2` … `UnboxedTuple8`, tuples returned by value.
+They are recognized by name rather than by an attribute, since `Init`, where they are declared, may
+be compiled by a compiler without them.
+-/
+public def unboxedTupleArity? (name : Name) : Option Nat :=
+  match name with
+  | .str (.str (.str .anonymous "Lean") "Compiler") s =>
+    if s.startsWith "UnboxedTuple" then
+      match (s.drop "UnboxedTuple".length).toNat? with
+      | some k => if 2 ≤ k && k ≤ 8 then some k else none
+      | none => none
+    else none
+  | _ => none
+
+mutual
+
+/--
+The layout C gives an `UnboxedTuple` of the mono types `args`: each field's IR type and offset,
+in order and at its alignment, the size, rounded to the largest alignment, and that alignment.
+`none` unless every field is a scalar or an unboxed value.
+-/
+public partial def unboxedTupleLayout (args : Array Expr) :
+    CoreM (Option (Array (Expr × Nat) × Nat × Nat)) := do
+  let mut fields := #[]
+  let mut offset := 0
+  let mut align := 1
+  for arg in args do
+    let type ← toImpureType arg
+    let some (size, fieldAlign) := unboxedFieldLayout? type | return none
+    offset := (offset + fieldAlign - 1) / fieldAlign * fieldAlign
+    fields := fields.push (type, offset)
+    offset := offset + size
+    align := max align fieldAlign
+  return some (fields, (offset + align - 1) / align * align, align)
 
 public partial def toImpureType (type : Expr) : CoreM Expr := do
   match type with
@@ -146,6 +174,10 @@ public partial def toImpureType (type : Expr) : CoreM Expr := do
   | _ => unreachable!
 where
   visitApp (declName : Name) (args : Array Lean.Expr) : CoreM Expr := do
+    if (unboxedTupleArity? declName).isSome then
+      if let some (_, size, align) ← unboxedTupleLayout args then
+        return ImpureType.struct declName size align
+      return ImpureType.object
     if let some info ← hasTrivialImpureStructure? declName then
       let ctorType ← getOtherDeclBaseType info.ctorName []
       let monoType ← toMonoType (getParamTypes (← instantiateForall ctorType args[*...info.numParams]))[info.fieldIdx]!
@@ -153,13 +185,7 @@ where
     else
       nameToImpureType declName
 
-/-- The C size and alignment of a field of an `[unboxed_struct]`: a scalar, or another
-`[unboxed_struct]`, which is laid out inline. -/
-def unboxedFieldLayout? (type : Expr) : Option (Nat × Nat) :=
-  match type.struct?, type.cAlign? with
-  | some (_, size), some align => some (size, align)
-  | none, some align => some (align, align)
-  | _, _ => none
+end
 
 /--
 The layout C gives the struct corresponding to the `[unboxed_struct]` constructor `ctorInfo`: for
@@ -472,12 +498,6 @@ Returns the runtime layout of constructor `ctorName`. Requires `compileDecls` to
 its inductive type.
 -/
 public def getCtorLayout (ctorName : Name) : CoreM CtorLayout := do
-  if let .str typeName "mk" := ctorName then
-    if let some k := unboxedWords? typeName then
-      return {
-        ctorInfo := { name := ctorName, cidx := 0, size := 0, usize := 0, ssize := 8 * k }
-        fieldInfo := (Array.range k).map fun i => .scalar 8 (8 * i) ImpureType.uint64
-      }
   let some info := ctorLayoutExt.find? (← getEnv) ctorName
     | throwError "`{ctorName}` was not compiled; `compileDecls` must run on inductive types first"
   return info

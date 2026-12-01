@@ -3826,6 +3826,16 @@ static inline float lean_float32_once(float* loc, lean_once_cell_t* tok, float (
     return lean_float32_once_cold(loc, tok, init);
 }
 
+/* A struct value of any size: `init` writes it to `loc`. */
+LEAN_EXPORT void lean_struct_once_cold(void* loc, lean_once_cell_t* tok, void (*init)(void*));
+
+static inline void lean_struct_once(void* loc, lean_once_cell_t* tok, void (*init)(void*)) {
+    if (LEAN_LIKELY(tok->state == 1)) {
+        return;
+    }
+    lean_struct_once_cold(loc, tok, init);
+}
+
 LEAN_EXPORT double lean_float_once_cold(double* loc, lean_once_cell_t* tok, double (*init)(void));
 
 static inline double lean_float_once(double* loc, lean_once_cell_t* tok, double (*init)(void)) {

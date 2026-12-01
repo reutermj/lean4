@@ -32,6 +32,18 @@ objects without reference counts and copies them where compiled code would copy 
 @[extern "lean_uarr_copy"] unsafe def uarrCopy {S : Type} (s : @& S) (nbytes : USize) : S :=
   unsafeCast (s, nbytes)
 
+/-- An `[unboxed_array]` of the `nbytes` bytes at offset `off` of the scalars of `src`, a struct
+value holding it, for the interpreter. -/
+@[extern "lean_uarr_of_scalars"] unsafe def uarrOfScalars {S T : Type} (src : @& T) (off nbytes : USize) :
+    S :=
+  unsafeCast (src, off, nbytes)
+
+/-- Writes the `nbytes` bytes of the `[unboxed_array]` `src` at offset `off` of the scalars of
+`dst`, a struct value the interpreter is building, in place. -/
+@[extern "lean_uarr_write_scalars"] unsafe def uarrWriteScalars {S T : Type} (dst : @& T) (off : USize)
+    (src : @& S) (nbytes : USize) : Unit :=
+  unsafeCast (dst, off, src, nbytes)
+
 /-- The `n` elements of an `[unboxed_array]` as an `Array`. -/
 @[extern "lean_uarr_to_array"] unsafe def uarrToArray {S α : Type} (s : @& S) (n : USize)
     (kind : UInt8) : Array α :=

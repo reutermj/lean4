@@ -125,6 +125,21 @@ def litValueImpureType (v : LCNF.LitValue) : Expr :=
   | .uint64 .. => ImpureType.uint64
   | .usize .. => ImpureType.usize
 
+/-- The mono type of the pure variable `fvarId`. -/
+def getPureType (fvarId : FVarId) : CompilerM Expr := do
+  let lctx := (← get).lctx
+  if let some decl := (lctx.letDecls .pure)[fvarId]? then return decl.type
+  if let some p := (lctx.params .pure)[fvarId]? then return p.type
+  throwError "unknown free variable {fvarId.name}"
+
+/-- The fields' IR types and offsets of an `UnboxedTuple` of the mono type `type`, if it is one
+kept as a value. -/
+def unboxedTupleFields? (type : Expr) : CoreM (Option (Name × Array (Expr × Nat) × Nat)) := do
+  let .const name _ := type.getAppFn | return none
+  if (unboxedTupleArity? name).isNone then return none
+  let some (fields, size, _) ← unboxedTupleLayout type.getAppArgs | return none
+  return some (name, fields, size)
+
 mutual
 
 partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .impure) := do
@@ -135,6 +150,14 @@ partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .
     let decl := ⟨decl.fvarId, decl.binderName, type, .lit litValue⟩
     continueLet decl
   | .proj typeName i fvarId =>
+    if (unboxedTupleArity? typeName).isSome then
+      if let some (_, fields, _) ← unboxedTupleFields? (← getPureType fvarId) then
+        -- A field of an `UnboxedTuple` value, at its offset.
+        match (← normFVar fvarId) with
+        | .fvar t =>
+          let (type, offset) := fields[i]!
+          return ← continueLet ⟨decl.fvarId, decl.binderName, type, .sproj 0 offset t⟩
+        | .erased => return ← continueErased decl.fvarId
     if let some info ← unboxedArrayInfo? typeName then
       -- An `[unboxed_array]`'s array field is a copy of its elements; its other field is a proof.
       if i != 0 then return ← continueErased decl.fvarId
@@ -171,6 +194,21 @@ partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .
     let env ← Lean.getEnv
     match env.find? name with
     | some (.ctorInfo ctorVal) =>
+      if (unboxedTupleArity? ctorVal.induct).isSome then
+        if let some (_, fields, size) ← unboxedTupleFields? decl.type then
+          -- An `UnboxedTuple` is built as a value: its fields stored at their offsets.
+          let type ← toImpureType decl.type
+          let tupleDecl : LetDecl .impure :=
+            ⟨decl.fvarId, decl.binderName, type, .ctor ⟨name, 0, 0, 0, size⟩ #[]⟩
+          modifyLCtx fun lctx => lctx.addLetDecl tupleDecl
+          let fieldArgs := irArgs.extract (start := ctorVal.numParams)
+          let rec setFields (i : Nat) : ToImpureM (Code .impure) := do
+            match fieldArgs[i]?, fields[i]? with
+            | some (.fvar y), some (ty, offset) =>
+              return .sset decl.fvarId 0 offset y ty (← setFields (i + 1))
+            | some .erased, some _ => setFields (i + 1)
+            | _, _ => k.toImpure
+          return .let tupleDecl (← setFields 0)
       if let some info ← unboxedArrayInfo? ctorVal.induct then
         -- An `[unboxed_array]` is built by copying its array's elements.
         return ← unboxedArrayCall `Lean.Compiler.uarrOfArray info irArgs[0]!
@@ -314,6 +352,20 @@ partial def Code.toImpure (c : Code .pure) : ToImpureM (Code .impure) := do
         else
           addSubst p.fvarId .erased
       k.toImpure
+    else if (unboxedTupleArity? c.typeName).isSome &&
+        (← unboxedTupleFields? (← getPureType c.discr)).isSome then
+      -- An `UnboxedTuple` value: its fields are at their offsets.
+      let some (_, fields, _) ← unboxedTupleFields? (← getPureType c.discr) | unreachable!
+      withNormFVarResult (← normFVar c.discr) fun discr => do
+        let some (Alt.alt _ ps k _) := c.alts[0]? | unreachable!
+        let rec bindFields (i : Nat) : ToImpureM (Code .impure) := do
+          match ps[i]?, fields[i]? with
+          | some p, some (ty, offset) =>
+            let decl : LetDecl .impure := ⟨p.fvarId, p.binderName, ty, .sproj 0 offset discr⟩
+            modifyLCtx fun lctx => lctx.addLetDecl decl
+            return .let decl (← bindFields (i + 1))
+          | _, _ => k.toImpure
+        bindFields 0
     else if let some info ← unboxedArrayInfo? c.typeName then
       -- An `[unboxed_array]`'s array is a copy of its elements; its proof is erased.
       withNormFVarResult (← normFVar c.discr) fun discr => do
