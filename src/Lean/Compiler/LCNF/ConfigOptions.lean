@@ -48,6 +48,14 @@ structure ConfigOptions where
   Insert reset-reuse instructions.
   -/
   resetReuse : Bool := true
+  /--
+  Turn a local function whose calls all pass their result to the same join point into a join point.
+  -/
+  contify : Bool := true
+  /-- Compute calls in a recursive function whose arguments never change once, before it. -/
+  hoistInvariants : Bool := true
+  /-- Return structures of scalars unboxed. -/
+  flattenResult : Bool := true
   deriving Inhabited
 
 register_builtin_option compiler.small : Nat := {
@@ -85,6 +93,21 @@ register_builtin_option compiler.reuse : Bool := {
   descr    := "heuristically insert reset/reuse instruction pairs"
 }
 
+register_builtin_option compiler.contify : Bool := {
+  defValue := true
+  descr    := "(compiler) turn local functions whose calls all continue with the same join point into join points"
+}
+
+register_builtin_option compiler.hoistInvariants : Bool := {
+  defValue := true
+  descr    := "(compiler) compute loop-invariant calls once, before the loop"
+}
+
+register_builtin_option compiler.flattenResult : Bool := {
+  defValue := true
+  descr    := "(compiler) return structures of scalars unboxed"
+}
+
 def toConfigOptions (opts : Options) : ConfigOptions := {
   smallThreshold := compiler.small.get opts
   maxRecInline   := compiler.maxRecInline.get opts
@@ -93,6 +116,9 @@ def toConfigOptions (opts : Options) : ConfigOptions := {
   extractClosed := compiler.extract_closed.get opts
   maxRecSpecialize := compiler.maxRecSpecialize.get opts
   resetReuse := compiler.reuse.get opts
+  contify := compiler.contify.get opts
+  hoistInvariants := compiler.hoistInvariants.get opts
+  flattenResult := compiler.flattenResult.get opts
 }
 
 end Lean.Compiler.LCNF
