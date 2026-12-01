@@ -1,0 +1,57 @@
+/-! `[unboxed_struct]` structures are passed by value; check every path that boxes them. -/
+
+@[unboxed_struct] structure W2 where
+  a : UInt64
+  b : UInt64
+  deriving DecidableEq, Inhabited
+
+@[unboxed_struct] structure Mixed where
+  x : UInt8
+  y : UInt32
+  z : Float
+  w : UInt16
+
+structure Holder where
+  w : W2
+  n : Nat
+
+@[noinline] def mk (x : UInt64) : W2 := ⟨x, x + 1⟩
+@[noinline] def swap (w : W2) : W2 := ⟨w.b, w.a⟩
+@[noinline] def mixed (m : Mixed) : Mixed := { m with y := m.y + 1, z := m.z * 2 }
+@[noinline] def total : W2 → UInt64
+  | ⟨a, b⟩ => a + b
+
+def origin : W2 := ⟨10, 20⟩
+
+def fib (n : Nat) : W2 := Id.run do
+  let mut w : W2 := ⟨0, 1⟩
+  for _ in [0:n] do
+    w := ⟨w.b, w.a + w.b⟩
+  return w
+
+@[noinline] def pair (x : UInt64) : W2 × W2 := (mk x, swap (mk x))
+
+@[noinline] def ioMk (x : UInt64) : IO W2 := return mk x
+
+def main : IO Unit := do
+  let w := swap (mk 5)
+  IO.println s!"swap: {w.a} {w.b}"
+  let arr : Array W2 := #[mk 1, mk 2, swap (mk 3)]
+  IO.println s!"array: {arr[2]!.a} {arr.size} {arr.foldl (fun s v => s + total v) 0}"
+  let h : Holder := ⟨mk 7, 3⟩
+  IO.println s!"holder: {h.w.b} {h.n}"
+  IO.println s!"eq: {decide (mk 1 = mk 1)} {decide (mk 1 = mk 2)}"
+  let m := mixed ⟨1, 2, 1.5, 3⟩
+  IO.println s!"mixed: {m.x} {m.y} {m.z} {m.w}"
+  IO.println s!"fib: {(fib 10).a}"
+  IO.println s!"constant: {origin.a + origin.b}"
+  let f := fun (v : W2) => v.a * 10 + v.b
+  IO.println s!"closure: {f (mk 4)} {(arr.map swap)[0]!.a}"
+  let o : Option W2 := some (mk 8)
+  IO.println s!"option: {o.map (·.b)}"
+  let (p, q) := pair 2
+  IO.println s!"pair: {p.a} {q.a}"
+  let v ← ioMk 9
+  IO.println s!"io: {v.b}"
+  match mk 30 with
+  | ⟨a, b⟩ => IO.println s!"match: {a} {b}"

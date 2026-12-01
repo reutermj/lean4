@@ -175,7 +175,10 @@ def computeImpureType (name : Name) : CoreM Expr := do
   let env ← Lean.getEnv
   let some (.inductInfo inductiveVal) := env.find? name | return ImpureType.tobject
   if unboxedStructAttr.hasTag env name then
-    return ← unboxedStructType inductiveVal
+    -- A structure that cannot be unboxed is reported and keeps its ordinary representation, so
+    -- that the declarations depending on it still compile.
+    try return ← unboxedStructType inductiveVal
+    catch ex => logError ex.toMessageData
   let ctorNames := inductiveVal.ctors
   let numCtors := ctorNames.length
   let mut numScalarCtors := 0

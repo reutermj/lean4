@@ -1,0 +1,3 @@
+unboxed_struct.lean:1:18-3:9: error: `[unboxed_struct]` `HasObject` has field of type `Nat`; only `UInt8`, `UInt16`, `UInt32`, `UInt64`, `Float32` and `Float` fields are supported
+unboxed_struct.lean:5:18-7:18: error: `[unboxed_struct]` `TwoCtors` must have exactly one constructor
+unboxed_struct.lean:9:18-9:42: error: `[unboxed_struct]` `NoFields` has no scalar fields
