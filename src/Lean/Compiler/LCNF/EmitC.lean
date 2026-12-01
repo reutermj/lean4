@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Compiler.LCNF.CompilerM
+import Lean.Compiler.LCNF.UnboxedArray
 import Lean.Compiler.LCNF.EmitUtil
 import Lean.Compiler.NameMangling
 import Lean.Compiler.LCNF.PhaseExt
@@ -120,6 +121,11 @@ structure Context where
   The parameters of the function that is currently being emitted.
   -/
   currParams : Array (Param .impure) := #[]
+  /--
+  Results of `[unboxed_array]` element writes done in place: each is the C variable of the array
+  written, which is not used after the write (`planInPlaceWrites`).
+  -/
+  inPlace : FVarIdHashSet := {}
 
 structure State where
   buf : String := ""
@@ -533,6 +539,116 @@ def isTailCall (code : Code .impure) : EmitM Bool  :=
     return fvarId == fvarId' && (← getCurrFn) == declName
   | _ => return false
 
+/-- The join points declared in `code`, by variable. -/
+partial def collectJps (code : Code .impure) (acc : FVarIdMap (Code .impure) := {}) :
+    FVarIdMap (Code .impure) :=
+  match code with
+  | .jp decl k => collectJps k (collectJps decl.value (acc.insert decl.fvarId decl.value))
+  | .let _ k | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => collectJps k acc
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => collectJps alt.getCode acc
+  | .return .. | .jmp .. | .unreach .. => acc
+
+/-- The variables `code` uses, including in the join points it may jump to. -/
+partial def usedFrom (jps : FVarIdMap (Code .impure)) (code : Code .impure) : FVarIdHashSet :=
+  go [code] {} {}
+where
+  go (todo : List (Code .impure)) (visited : FVarIdHashSet) (acc : FVarIdHashSet) : FVarIdHashSet :=
+    match todo with
+    | [] => acc
+    | c :: todo =>
+      let used := c.collectUsed
+      let next := used.fold (init := (([] : List (Code .impure)), visited)) fun (n, v) x =>
+        match jps.get? x with
+        | some body => if v.contains x then (n, v) else (body :: n, v.insert x)
+        | none => (n, v)
+      go (next.1 ++ todo) next.2 (used.fold (init := acc) fun acc x => acc.insert x)
+
+/-- The array an element write `x := uarrSet* src ..` in `code` writes. -/
+partial def findWrite (x : FVarId) (code : Code .impure) : Option FVarId :=
+  match code with
+  | .let decl k =>
+    if decl.fvarId == x then
+      match decl.value with
+      | .fap _ args => match args[1]? with | some (Arg.fvar src) => some src | _ => none
+      | _ => none
+    else findWrite x k
+  | .jp decl k => (findWrite x decl.value).or (findWrite x k)
+  | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => findWrite x k
+  | .cases c => c.alts.foldl (init := none) fun r alt => r.or (findWrite x alt.getCode)
+  | .return .. | .jmp .. | .unreach .. => none
+/-- The variable an in-place result names. -/
+partial def inPlaceRoot (aliases : FVarIdHashSet) (x : FVarId) (code : Code .impure) : FVarId :=
+  match findWrite x code with
+  | some src => if aliases.contains x then inPlaceRoot aliases src code else x
+  | none => x
+/-- The arguments of the jumps to each join point in `code`. -/
+partial def collectJumps (code : Code .impure) (acc : FVarIdMap (Array (Array (Arg .impure)))) :
+  FVarIdMap (Array (Array (Arg .impure))) :=
+  match code with
+  | .jmp jp args => acc.insert jp ((acc.getD jp #[]).push args)
+  | .jp decl k => collectJumps k (collectJumps decl.value acc)
+  | .let _ k | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => collectJumps k acc
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => collectJumps alt.getCode acc
+  | .return .. | .unreach .. => acc
+
+/--
+The element writes `x := uarrSet* s n i v` on an `[unboxed_array]` value `s` that nothing reads
+afterwards, neither the code after it nor a join point it may jump to: they are done on `s`
+itself, which `x` then names. Otherwise each write would copy the whole array, as C would for
+`t = s; t[i] = v;`.
+-/
+partial def planInPlaceWrites (code : Code .impure) : EmitM FVarIdHashSet := do
+  let jps := collectJps code
+  let writes ← go code jps {}
+  planJpParams code jps writes
+where
+  /--
+  A join point's array parameter that every jump passes the same function parameter `r`, which its
+  body does not otherwise use, is `r`: jumping to it then copies nothing.
+  -/
+  planJpParams (code : Code .impure) (jps : FVarIdMap (Code .impure)) (acc : FVarIdHashSet) :
+      EmitM FVarIdHashSet := do
+    let params := (← read).currParams.map (·.fvarId)
+    let mut acc := acc
+    for (jp, argss) in (collectJumps code {}).toList do
+      let some jpDecl ← findFunDecl? (pu := .impure) jp | continue
+      let some body := jps.get? jp | continue
+      let used := body.collectUsed
+      for h : i in *...jpDecl.params.size do
+        let p := jpDecl.params[i]
+        unless p.type.isStruct do continue
+        let roots := argss.filterMap fun args => match args[i]? with
+          | some (Arg.fvar x) => some (inPlaceRoot acc x code)
+          | _ => none
+        let some r := roots[0]? | continue
+        unless roots.size == argss.size && roots.all (· == r) do continue
+        unless params.contains r && !used.contains r do continue
+        let name ← getBinderName r
+        modifyLCtx fun lctx => lctx.addParam (pu := .impure) { p with binderName := name }
+        acc := acc.insert p.fvarId
+    return acc
+  go (code : Code .impure) (jps : FVarIdMap (Code .impure)) (acc : FVarIdHashSet) :
+      EmitM FVarIdHashSet := do
+    match code with
+    | .let decl k =>
+      let mut acc := acc
+      if let .fap (.str `Lean.Compiler f) args := decl.value then
+        if f.startsWith "uarrSet" then
+          if let some (Arg.fvar src) := args[1]? then
+            if (← getType src).isStruct && !(usedFrom jps k).contains src then
+              let name ← getBinderName src
+              modifyLCtx fun lctx => lctx.addLetDecl { decl with binderName := name }
+              acc := acc.insert decl.fvarId
+      go k jps acc
+    | .jp decl k => go k jps (← go decl.value jps acc)
+    | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+    | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => go k jps acc
+    | .cases c => c.alts.foldlM (init := acc) fun acc alt => go alt.getCode jps acc
+    | .return .. | .jmp .. | .unreach .. => return acc
+
 def declareVars (code : Code .impure) : EmitM Bool :=
   go code false
 where
@@ -541,12 +657,15 @@ where
     | .let decl k =>
       if ← isTailCall code then
         return didChange
+      else if (← read).inPlace.contains decl.fvarId then
+        go k didChange
       else
         declareVar decl.binderName decl.type
         go k true
     | .jp decl k =>
-      declareParams decl.params
-      go k (didChange || !decl.params.isEmpty)
+      let ps := decl.params.filter (!(← read).inPlace.contains ·.fvarId)
+      declareParams ps
+      go k (didChange || !ps.isEmpty)
     | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
     | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. => go k didChange
     | .cases .. | .return .. | .jmp .. | .unreach .. => return didChange
@@ -656,6 +775,22 @@ where
       emitCName f
 
   emitFap (fn : Name) (args : Array (Arg .impure)) : EmitM Unit := do
+    -- An element of an `[unboxed_array]` value, read or written in place.
+    if isUnboxedArrayAccess fn then
+      if let some (Arg.fvar s) := args[1]? then
+        if (← getType s).isStruct then
+          if let #[_, _, i] := args then
+            emit "memcpy(&"; emit decl.binderName; emit ", "; emit s; emit ".data + "; emit i
+            emit " * sizeof("; emit decl.binderName; emit "), sizeof("; emit decl.binderName
+            emitLn "));"
+            return
+          if let #[_, _, _, i, v] := args then
+            unless (← read).inPlace.contains decl.fvarId do
+              emit decl.binderName; emit " = "; emit s; emitLn ";"
+            -- An in-place write's result names the array written (`planInPlaceWrites`).
+            emit "memcpy("; emit decl.fvarId; emit ".data + "; emit i; emit " * sizeof("; emit v
+            emit "), &"; emit v; emit ", sizeof("; emit v; emitLn "));"
+            return
     let some sig ← getImpureSignature? fn | unreachable!
     let ps := sig.params
     withEmitAssignment do
@@ -703,7 +838,13 @@ where
         emit s!"lean_apply_{args.size}("; emit fvarId; emit ", "; emitArgs args; emit ")"
 
   emitBox (ty : Expr) (fvarId : FVarId) : EmitM Unit := do
-    if let some (_, ssize) := ty.struct? then
+    if let some (typeName, ssize) := ty.struct? then
+      if unboxedArrayAttr.hasTag (← getEnv) typeName then
+        -- An `[unboxed_array]` boxes to a byte array object, which has room for any length.
+        withEmitAssignment do emitCApp3 "lean_alloc_sarray" 1 ssize ssize
+        emit "memcpy(lean_sarray_cptr("; emit decl.binderName; emit "), "; emit fvarId
+        emitLn s!".data, {ssize});"
+        return
       -- The boxed form is the constructor object the structure would otherwise be.
       withEmitAssignment do emitCApp3 "lean_alloc_ctor" 0 0 ssize
       emit "memcpy(lean_ctor_scalar_cptr("; emit decl.binderName; emit "), "; emit fvarId
@@ -713,7 +854,11 @@ where
         emitCApp1 ty.boxOpName fvarId
 
   emitUnbox (fvarId : FVarId) : EmitM Unit := do
-    if let some (_, ssize) := decl.type.struct? then
+    if let some (typeName, ssize) := decl.type.struct? then
+      if unboxedArrayAttr.hasTag (← getEnv) typeName then
+        emit "memcpy("; emit decl.binderName; emit ".data, lean_sarray_cptr("; emit fvarId
+        emitLn s!"), {ssize});"
+        return
       emit "memcpy("; emit decl.binderName; emit ".data, lean_ctor_scalar_cptr("; emit fvarId
       emitLn s!"), {ssize});"
     else
@@ -938,7 +1083,9 @@ where
     if args.size != ps.size then
       throwError "invalid jump"
     for arg in args, p in ps do
-      emit p.binderName; emit " = "; emit arg; emitLn ";"
+      -- A parameter that names its argument's variable (`planInPlaceWrites`) is assigned already.
+      unless (← read).inPlace.contains p.fvarId do
+        emit p.fvarId; emit " = "; emit arg; emitLn ";"
     emit "goto "; emit fvarId; emitLn ";"
 
   emitUnreach : EmitM Unit := do
@@ -1004,7 +1151,9 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       -- goto marker for tail recursion
       emitLn "_start:"
       withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps }) do
-        emitCode code
+        let inPlace ← planInPlaceWrites code
+        withReader (fun ctx => { ctx with inPlace }) do
+          emitCode code
 
 def emitFns : EmitM Unit := do
   (← getLocalDecls).forM go

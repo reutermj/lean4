@@ -23,6 +23,7 @@ public import Lean.Compiler.LCNF.ToImpure
 public import Lean.Compiler.LCNF.FlattenParams
 public import Lean.Compiler.LCNF.HoistInvariants
 public import Lean.Compiler.LCNF.FlattenResult
+public import Lean.Compiler.LCNF.UnboxedArrays
 public import Lean.Compiler.LCNF.PushProj
 public import Lean.Compiler.LCNF.ResetReuse
 public import Lean.Compiler.LCNF.SimpCase
@@ -124,6 +125,7 @@ def builtinPassManager : PassManager := {
   ]
   monoPasses := #[
     simp (occurrence := 3) (phase := .mono),
+    unboxedArrays,
     reduceJpArity (phase := .mono),
     structProjCases,
     extendJoinPointContext (phase := .mono) (occurrence := 0),

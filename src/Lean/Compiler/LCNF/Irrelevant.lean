@@ -10,6 +10,7 @@ public import Lean.EnvExtension
 public import Lean.Compiler.LCNF.CompilerM
 import Lean.Compiler.LCNF.BaseTypes
 import Lean.Compiler.LCNF.Util
+import Lean.Compiler.LCNF.UnboxedArray
 
 namespace Lean.Compiler.LCNF
 
@@ -57,6 +58,8 @@ Computes `some fieldIdx` if `declName` is the name of an inductive datatype s.t.
 def Irrelevant.computeHasTrivialStructure?
     (trivialType : Expr → MetaM Bool) (declName : Name) : CoreM (Option TrivialStructureInfo) := do
   if isRuntimeBuiltinType declName then return none
+  -- An `[unboxed_array]` is its elements' bytes, not its array field.
+  if unboxedArrayAttr.hasTag (← getEnv) declName then return none
   let .inductInfo info ← getConstInfo declName | return none
   if info.isUnsafe || info.isRec then return none
   let [ctorName] := info.ctors | return none

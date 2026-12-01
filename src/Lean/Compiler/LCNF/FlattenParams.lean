@@ -10,6 +10,7 @@ public import Lean.Compiler.LCNF.PassManager
 import Lean.Compiler.LCNF.MonoTypes
 import Lean.Compiler.LCNF.BaseTypes
 import Lean.Compiler.LCNF.Util
+import Lean.Compiler.LCNF.UnboxedArray
 import Lean.Compiler.LCNF.Simp
 
 public section
@@ -51,8 +52,9 @@ def structFields? (type : Expr) : CoreM (Option (Name × Nat × Array Expr)) := 
   let .const typeName _ := type.getAppFn | return none
   let some (.inductInfo { ctors := [ctorName], isRec := false, numIndices := 0, numParams, .. }) :=
     (← getEnv).find? typeName | return none
-  -- The runtime represents these (`Thunk`, `Task`, ...) by objects other than constructors.
-  if isRuntimeBuiltinType typeName then return none
+  -- The runtime represents these (`Thunk`, `Task`, ...) by objects other than constructors, and an
+  -- `[unboxed_array]` by its elements, not by its array field.
+  if isRuntimeBuiltinType typeName || unboxedArrayAttr.hasTag (← getEnv) typeName then return none
   if (← hasTrivialStructure? typeName).isSome then return none
   let args := type.getAppArgs
   unless args.size == numParams do return none

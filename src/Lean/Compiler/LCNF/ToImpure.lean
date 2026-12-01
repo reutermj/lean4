@@ -135,6 +135,12 @@ partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .
     let decl := ⟨decl.fvarId, decl.binderName, type, .lit litValue⟩
     continueLet decl
   | .proj typeName i fvarId =>
+    if let some info ← unboxedArrayInfo? typeName then
+      -- An `[unboxed_array]`'s array field is a copy of its elements; its other field is a proof.
+      if i != 0 then return ← continueErased decl.fvarId
+      match (← normFVar fvarId) with
+      | .fvar s => return ← unboxedArrayCall `Lean.Compiler.uarrToArray info (.fvar s) ImpureType.object
+      | .erased => return ← continueErased decl.fvarId
     if let some info ← hasTrivialImpureStructure? typeName then
       if info.fieldIdx == i then
         addSubst decl.fvarId (.fvar fvarId)
@@ -165,6 +171,10 @@ partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .
     let env ← Lean.getEnv
     match env.find? name with
     | some (.ctorInfo ctorVal) =>
+      if let some info ← unboxedArrayInfo? ctorVal.induct then
+        -- An `[unboxed_array]` is built by copying its array's elements.
+        return ← unboxedArrayCall `Lean.Compiler.uarrOfArray info irArgs[0]!
+          (← nameToImpureType ctorVal.induct)
       if let some info ← hasTrivialImpureStructure? ctorVal.induct then
         let arg := args[info.numParams + info.fieldIdx]!
         LCNF.addSubst decl.fvarId arg
@@ -236,6 +246,15 @@ where
     addSubst fvarId .erased
     k.toImpure
 
+  /-- `decl := f s length kind`, for the `[unboxed_array]` conversion `f`. -/
+  unboxedArrayCall (f : Name) (info : UnboxedArrayInfo) (arg : Arg .impure) (type : Expr) :
+      ToImpureM (Code .impure) := do
+    let n ← mkLetDecl `_n ImpureType.usize (.lit (.usize info.length.toUInt64))
+    let kind ← mkLetDecl `_kind ImpureType.uint8 (.lit (.uint8 info.kind.toUInt8))
+    let decl := ⟨decl.fvarId, decl.binderName, type,
+      .fap f #[.erased, .erased, arg, .fvar n.fvarId, .fvar kind.fvarId]⟩
+    return .let n (.let kind (← continueLet decl))
+
   mkFap (name : Name) (args : Array (Arg .impure)) : ToImpureM (Code .impure) := do
     continueLet ⟨decl.fvarId, decl.binderName, ← toImpureType decl.type, .fap name args⟩
 
@@ -295,6 +314,19 @@ partial def Code.toImpure (c : Code .pure) : ToImpureM (Code .impure) := do
         else
           addSubst p.fvarId .erased
       k.toImpure
+    else if let some info ← unboxedArrayInfo? c.typeName then
+      -- An `[unboxed_array]`'s array is a copy of its elements; its proof is erased.
+      withNormFVarResult (← normFVar c.discr) fun discr => do
+        let some (Alt.alt _ ps k _) := c.alts[0]? | unreachable!
+        for p in ps[1...*] do addSubst p.fvarId .erased
+        let some p := ps[0]? | k.toImpure
+        let n ← mkLetDecl `_n ImpureType.usize (.lit (.usize info.length.toUInt64))
+        let kind ← mkLetDecl `_kind ImpureType.uint8 (.lit (.uint8 info.kind.toUInt8))
+        let decl : LetDecl .impure := ⟨p.fvarId, p.binderName, ImpureType.object,
+          .fap `Lean.Compiler.uarrToArray #[.erased, .erased, .fvar discr, .fvar n.fvarId,
+            .fvar kind.fvarId]⟩
+        modifyLCtx fun lctx => lctx.addLetDecl decl
+        return .let n (.let kind (.let decl (← k.toImpure)))
     else if (← nameToImpureType c.typeName).isStruct then
       -- An `[unboxed_struct]` has one constructor: its fields are projections of the value.
       withNormFVarResult (← normFVar c.discr) fun discr => do

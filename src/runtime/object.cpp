@@ -2665,6 +2665,81 @@ extern "C" LEAN_EXPORT obj_res lean_float_array_mk(obj_arg a) {
     return r;
 }
 
+// `[unboxed_array]`s in the interpreter, and in their boxed form, a byte array object of their
+// elements' bytes (`Init/Data/UnboxedArray.lean`); a constructor object's scalars would be limited to
+// `LEAN_MAX_CTOR_SCALARS_SIZE` bytes. Compiled code reads and writes elements in place instead.
+// Nothing counts references to these objects, so the functions neither consume nor change them.
+
+static usize uarr_elem_size(uint8 kind) {
+    static const usize sizes[] = {1, 2, 4, 8, 4, 8};
+    return sizes[kind];
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uarr_of_array(b_obj_arg a, usize n, uint8 kind) {
+    usize es = uarr_elem_size(kind);
+    obj_res r = lean_alloc_sarray(1, n * es, n * es);
+    uint8 * d = lean_sarray_cptr(r);
+    memset(d, 0, n * es);
+    usize sz = lean_array_size(a);
+    for (usize i = 0; i < n && i < sz; i++) {
+        object * e = lean_array_get_core(a, i);
+        switch (kind) {
+        case 0: { uint8 v = lean_unbox(e); memcpy(d + i, &v, 1); break; }
+        case 1: { uint16 v = lean_unbox(e); memcpy(d + 2 * i, &v, 2); break; }
+        case 2: { uint32 v = lean_unbox_uint32(e); memcpy(d + 4 * i, &v, 4); break; }
+        case 3: { uint64 v = lean_unbox_uint64(e); memcpy(d + 8 * i, &v, 8); break; }
+        case 4: { float v = lean_unbox_float32(e); memcpy(d + 4 * i, &v, 4); break; }
+        default: { double v = lean_unbox_float(e); memcpy(d + 8 * i, &v, 8); break; }
+        }
+    }
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uarr_to_array(b_obj_arg s, usize n, uint8 kind) {
+    obj_res r = lean_alloc_array(n, n);
+    uint8 const * d = lean_sarray_cptr(s);
+    object ** dest = lean_array_cptr(r);
+    for (usize i = 0; i < n; i++) {
+        switch (kind) {
+        case 0: { uint8 v; memcpy(&v, d + i, 1); dest[i] = lean_box(v); break; }
+        case 1: { uint16 v; memcpy(&v, d + 2 * i, 2); dest[i] = lean_box(v); break; }
+        case 2: { uint32 v; memcpy(&v, d + 4 * i, 4); dest[i] = lean_box_uint32(v); break; }
+        case 3: { uint64 v; memcpy(&v, d + 8 * i, 8); dest[i] = lean_box_uint64(v); break; }
+        case 4: { float v; memcpy(&v, d + 4 * i, 4); dest[i] = lean_box_float32(v); break; }
+        default: { double v; memcpy(&v, d + 8 * i, 8); dest[i] = lean_box_float(v); break; }
+        }
+    }
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uarr_copy(b_obj_arg s, usize nbytes) {
+    obj_res r = lean_alloc_sarray(1, nbytes, nbytes);
+    memcpy(lean_sarray_cptr(r), lean_sarray_cptr(s), nbytes);
+    return r;
+}
+
+#define LEAN_UARR_ACCESS(SUFFIX, T)                                                        \
+extern "C" LEAN_EXPORT T lean_uarr_get_##SUFFIX(b_obj_arg s, usize i) {                    \
+    T v;                                                                                   \
+    memcpy(&v, lean_sarray_cptr(s) + i * sizeof(T),                                       \
+           sizeof(T));                                                                     \
+    return v;                                                                              \
+}                                                                                          \
+extern "C" LEAN_EXPORT obj_res lean_uarr_set_##SUFFIX(b_obj_arg s, usize n, usize i, T v) { \
+    obj_res r = lean_alloc_sarray(1, n * sizeof(T), n * sizeof(T));                        \
+    uint8 * d = lean_sarray_cptr(r);                                                       \
+    memcpy(d, lean_sarray_cptr(s), n * sizeof(T));                                         \
+    memcpy(d + i * sizeof(T), &v, sizeof(T));                                              \
+    return r;                                                                              \
+}
+LEAN_UARR_ACCESS(u8, uint8)
+LEAN_UARR_ACCESS(u16, uint16)
+LEAN_UARR_ACCESS(u32, uint32)
+LEAN_UARR_ACCESS(u64, uint64)
+LEAN_UARR_ACCESS(f32, float)
+LEAN_UARR_ACCESS(f64, double)
+#undef LEAN_UARR_ACCESS
+
 extern "C" LEAN_EXPORT obj_res lean_float_array_data(obj_arg a) {
     usize sz       = lean_sarray_size(a);
     obj_res r      = lean_alloc_array(sz, sz);

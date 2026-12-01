@@ -7,6 +7,8 @@ module
 
 prelude
 public import Lean.Compiler.LCNF.Irrelevant
+public import Lean.Compiler.LCNF.UnboxedArray
+import Lean.Meta.Offset
 import Lean.Compiler.LCNF.MonoTypes
 import Lean.Runtime
 import Init.Data.Format.Macro
@@ -188,6 +190,49 @@ def unboxedLayout (typeName : Name) (ctorInfo : ConstructorVal) :
       align := max align fieldAlign
     return (fields, (offset + align - 1) / align * align, align)
 
+/-- An `[unboxed_array]`'s length, its element's size in bytes and IR type, and the element kind
+the runtime's conversions take: 0 to 3 for `UInt8` to `UInt64`, 4 for `Float32`, 5 for `Float`. -/
+public structure UnboxedArrayInfo where
+  length : Nat
+  elemSize : Nat
+  elemType : Expr
+  kind : Nat
+  deriving Inhabited
+
+/-- The layout of `[unboxed_array]` `typeName`: its fields must be an `Array` of scalars and a proof
+that its size is a literal. -/
+public def unboxedArrayInfo? (typeName : Name) : CoreM (Option UnboxedArrayInfo) := do
+  unless unboxedArrayAttr.hasTag (← getEnv) typeName do return none
+  let some (.inductInfo { ctors := [ctorName], numIndices := 0, isRec := false, .. }) :=
+    (← getEnv).find? typeName
+    | throwError "`[unboxed_array]` `{typeName}` must be a non-recursive structure"
+  let some (.ctorInfo ctorInfo) := (← getEnv).find? ctorName | unreachable!
+  unless ctorInfo.numParams == 0 && ctorInfo.numFields == 2 do
+    throwError "`[unboxed_array]` `{typeName}` must have exactly two fields, an array and its size"
+  Meta.MetaM.run' <| Meta.forallTelescope ctorInfo.type fun fields _ => do
+    let arrayType ← Meta.whnf (← fields[0]!.fvarId!.getType)
+    let some elem := arrayType.app1? ``Array
+      | throwError "`[unboxed_array]` `{typeName}`'s first field must be an `Array`"
+    let elemType ← toImpureType (← toMonoType (← toLCNFType elem))
+    let kindSize? : Option (Nat × Nat) := match elemType with
+      | .const ``UInt8 _ => some (0, 1)
+      | .const ``UInt16 _ => some (1, 2)
+      | .const ``UInt32 _ => some (2, 4)
+      | .const ``UInt64 _ => some (3, 8)
+      | .const ``Float32 _ => some (4, 4)
+      | .const ``Float _ => some (5, 8)
+      | _ => none
+    let some (kind, elemSize) := kindSize?
+      | throwError "`[unboxed_array]` `{typeName}`'s elements must be `UInt8` … `UInt64`, `Float32` \
+          or `Float`, or a type represented as one"
+    let sizeType ← Meta.whnfR (← fields[1]!.fvarId!.getType)
+    let some (_, _, rhs) := sizeType.eq?
+      | throwError "`[unboxed_array]` `{typeName}`'s second field must be `data.size = n`"
+    let some length ← (Meta.evalNat (← instantiateMVars rhs)).run
+      | throwError "`[unboxed_array]` `{typeName}`'s length must be a literal"
+    if length == 0 then throwError "`[unboxed_array]` `{typeName}` must not be empty"
+    return some { length, elemSize, elemType, kind }
+
 /-- The `struct` type of an `[unboxed_struct]`. -/
 def unboxedStructType (inductiveVal : InductiveVal) : CoreM Expr := do
   let [ctorName] := inductiveVal.ctors
@@ -209,6 +254,11 @@ def computeImpureType (name : Name) : CoreM Expr := do
   if let some type := builtinImpureType? name then return type
   let env ← Lean.getEnv
   let some (.inductInfo inductiveVal) := env.find? name | return ImpureType.tobject
+  if unboxedArrayAttr.hasTag env name then
+    try
+      if let some info ← unboxedArrayInfo? name then
+        return ImpureType.struct name (info.length * info.elemSize) info.elemSize
+    catch ex => logError ex.toMessageData
   if unboxedStructAttr.hasTag env name then
     -- A structure that cannot be unboxed is reported and keeps its ordinary representation, so
     -- that the declarations depending on it still compile.
@@ -309,6 +359,13 @@ where
     layout.ctorInfo.checkValid
   fillCache : CoreM CtorLayout := do
     let .some (.ctorInfo ctorInfo) := (← getEnv).find? ctorName | unreachable!
+    -- An `[unboxed_array]` is built and taken apart by converting from and to its array
+    -- (`ToImpure`), not field by field.
+    if (← unboxedArrayInfo? ctorInfo.induct).isSome then
+      return {
+        ctorInfo := { name := ctorName, cidx := 0, size := 0, usize := 0, ssize := 0 }
+        fieldInfo := #[.erased, .erased]
+      }
     -- An `[unboxed_struct]`'s fields sit where C puts them, in the value and in its boxed form.
     if (← nameToImpureType ctorInfo.induct).isStruct then
       let (fields, size, _) ← unboxedLayout ctorInfo.induct ctorInfo

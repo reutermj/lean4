@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Compiler.IR.CompilerM
 public import Lean.Compiler.IR.ToIRType
+import Lean.Compiler.LCNF.UnboxedArray
 
 public section
 
@@ -72,6 +73,17 @@ projecting a nested struct copy rather than share.
 def copyStruct (dst src : VarId) (typeName : Name) (ssize : Nat) (k : FnBody) (srcOff := 0) :
     M FnBody := do
   return .vdecl dst .object (.ctor ⟨typeName, 0, 0, 0, ssize⟩ #[]) (← copyBytes dst src srcOff 0 ssize k)
+
+/-- A copy of an `[unboxed_array]`'s `ssize` bytes, a byte array object (`uarrCopy`). -/
+def copyUnboxedArray (dst src : VarId) (ssize : Nat) (k : FnBody) : M FnBody := do
+  let n ← freshVar
+  return .vdecl n .usize (.lit (.num ssize))
+    (.vdecl dst .object (.fap `Lean.Compiler.uarrCopy #[.erased, .var src, .var n]) k)
+
+/-- A copy of a struct value's bytes, as `copyStruct` or, for an `[unboxed_array]`, `copyUnboxedArray`. -/
+def copyValue (dst src : VarId) (typeName : Name) (ssize : Nat) (k : FnBody) : M FnBody := do
+  if Lean.Compiler.LCNF.unboxedArrayAttr.hasTag (← Lean.getEnv) typeName then copyUnboxedArray dst src ssize k
+  else copyStruct dst src typeName ssize k
 
 def bindErased (fvarId : FVarId) : M Unit := do
   modify fun s => { s with vars := s.vars.insertIfNew fvarId .erased }
@@ -194,14 +206,14 @@ partial def lowerLet (decl : LCNF.LetDecl .impure) (k : LCNF.Code .impure) : M F
     withGetFVarValue var fun var => do
       if let some (typeName, ssize) := ty.struct? then
         let dst ← bindVar decl.fvarId
-        copyStruct dst var typeName ssize (← lowerCode k)
+        copyValue dst var typeName ssize (← lowerCode k)
       else
         continueLet (.box (toIRType ty) var)
   | .unbox var =>
     withGetFVarValue var fun var => do
       if let some (typeName, ssize) := decl.type.struct? then
         let dst ← bindVar decl.fvarId
-        copyStruct dst var typeName ssize (← lowerCode k)
+        copyValue dst var typeName ssize (← lowerCode k)
       else
         continueLet (.unbox var)
   | .isShared var =>

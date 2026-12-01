@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Compiler.LCNF.CompilerM
 public import Lean.Compiler.LCNF.PassManager
+import Lean.Compiler.LCNF.UnboxedArray
 import Lean.Compiler.LCNF.ElimDead
 import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.LCNF.AuxDeclCache
@@ -316,6 +317,13 @@ where
     | .box .. | .unbox .. | .isShared .. => unreachable!
 
   visitLet (code : Code .impure) (decl : LetDecl .impure) (k : Code .impure) : BoxM (Code .impure) := do
+    -- Element access on an `[unboxed_array]` value is compiled in place on the value (`EmitC`): its
+    -- argument is not boxed for the runtime function, nor its result unboxed from one.
+    if let .fap f args := decl.value then
+      if isUnboxedArrayAccess f then
+        if let some (Arg.fvar s) := args[1]? then
+          if (← getType s).isStruct then
+            return code.updateLet! decl (← k.explicitBoxing)
     let type ← tryCorrectLetDeclType decl.type decl.value
     let decl ← decl.update type decl.value
     let k ← k.explicitBoxing
