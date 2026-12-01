@@ -166,6 +166,12 @@ where
             occursCheck nextDecl nextK illegalSet
         | _ => occursCheck decl k illegalSet
 
+/-- `Float.ofBits` or `Float32.ofBits` of a value: a bit cast, inlined by the runtime. -/
+def isFloatOfBits (v : LetValue .pure) : Bool :=
+  match v with
+  | .const ``Float.ofBits _ #[_] | .const ``Float32.ofBits _ #[_] => true
+  | _ => false
+
 mutual
 
 partial def visitCode (code : Code .pure) : M (Code .pure) := do
@@ -176,8 +182,10 @@ partial def visitCode (code : Code .pure) : M (Code .pure) := do
         let name ← performExtraction decl
         let decl ← decl.updateValue (.const name [] #[])
         return code.updateLet! decl (← visitCode k)
-      -- An `[unboxed_struct]` value is cheaper to build in place than to read from a global.
-      else if !(← toImpureType decl.type).isStruct && (← shouldExtractLetValue true decl.value) then
+      -- An `[unboxed_struct]` value is cheaper to build in place than to read from a global, and
+      -- so is a float from its bits, which the C compiler folds into a constant.
+      else if !(← toImpureType decl.type).isStruct && !isFloatOfBits decl.value &&
+          (← shouldExtractLetValue true decl.value) then
         let name ← performExtraction decl
         let decl ← decl.updateValue (.const name [] #[])
         return code.updateLet! decl (← visitCode k)
