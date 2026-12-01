@@ -9,6 +9,8 @@ public import Lean.Compiler.LCNF.Internalize
 public import Lean.Compiler.LCNF.PassManager
 import Lean.Compiler.LCNF.MonoTypes
 import Lean.Compiler.LCNF.BaseTypes
+import Lean.Compiler.LCNF.Util
+import Lean.Compiler.LCNF.Simp
 
 public section
 
@@ -49,6 +51,8 @@ def structFields? (type : Expr) : CoreM (Option (Name × Nat × Array Expr)) := 
   let .const typeName _ := type.getAppFn | return none
   let some (.inductInfo { ctors := [ctorName], isRec := false, numIndices := 0, numParams, .. }) :=
     (← getEnv).find? typeName | return none
+  -- The runtime represents these (`Thunk`, `Task`, ...) by objects other than constructors.
+  if isRuntimeBuiltinType typeName then return none
   if (← hasTrivialStructure? typeName).isSome then return none
   let args := type.getAppArgs
   unless args.size == numParams do return none
@@ -86,6 +90,26 @@ partial def onlyTakenApart (self : Name) (x : FVarId) (code : Code .pure) : Stat
   | .jmp _ args => return args.all argOk
   | .return y => return y != x
   | .unreach _ => return true
+
+/--
+Whether some call to `self` in `code` passes, as its argument `idx`, a structure built there with
+`ctorName`. Only then does flattening save work: a parameter passed on unchanged, such as an
+environment a loop reads from, would only be split into more parameters.
+-/
+partial def rebuiltForSelf (self : Name) (idx : Nat) (ctorName : Name) (code : Code .pure) :
+    CompilerM Bool := do
+  match code with
+  | .let decl k =>
+    if let .const n _ args := decl.value then
+      if n == self then
+        if let some (.fvar y) := args[idx]? then
+          if let some (.const c _ _) ← findLetValue? (pu := .pure) y then
+            if c == ctorName then return true
+    rebuiltForSelf self idx ctorName k
+  | .jp decl k | .fun decl k =>
+    return (← rebuiltForSelf self idx ctorName decl.value) || (← rebuiltForSelf self idx ctorName k)
+  | .cases c => c.alts.anyM fun alt => rebuiltForSelf self idx ctorName alt.getCode
+  | .jmp .. | .return .. | .unreach .. => return false
 
 structure Context where
   self : Name
@@ -131,12 +155,13 @@ open FlattenParams Internalize
 
 def Decl.flattenParams (decl : Decl .pure) : CompilerM (Array (Decl .pure)) := do
   let .code code := decl.value | return #[decl]
-  -- The first parameter that qualifies; a further one is flattened when the pass runs again.
+  -- The first parameter that qualifies; the pass flattens a further one in its next round.
   for h : idx in *...decl.params.size do
     let p := decl.params[idx]
     let some (ctorName, numParams, fieldTypes) ← structFields? p.type | continue
     let (ok, recursive) ← (onlyTakenApart decl.name p.fvarId code).run false
     unless ok && recursive do continue
+    unless ← rebuiltForSelf decl.name idx ctorName code do continue
     let .const typeName _ := p.type.getAppFn | continue
     let worker := decl.name ++ `_flat
     trace[Compiler.flattenParams] "{decl.name}: flattening {p.binderName}"
@@ -168,12 +193,32 @@ def Decl.flattenParams (decl : Decl .pure) : CompilerM (Array (Decl .pure)) := d
     return #[workerDecl, wrapperDecl]
   return #[decl]
 
+/-- Rounds of flattening, each a structure deeper: enough for a loop over a dozen variables. -/
+def maxRounds : Nat := 12
+
 def flattenParams : Pass where
   phase := .mono
   phaseOut := .mono
   name := `flattenParams
   run := fun decls => do
-    decls.foldlM (init := #[]) fun decls decl => return decls ++ (← decl.flattenParams)
+    let mut done := #[]
+    let mut todo := decls
+    /- A loop over several variables has a nested state, `(a, (b, c))`, whose inner structure only
+    qualifies once `simp` has taken apart the one the worker rebuilds; so each round flattens a
+    level and simplifies the new workers for the next. -/
+    for _ in *...maxRounds do
+      if todo.isEmpty then break
+      let mut next := #[]
+      for decl in todo do
+        match ← decl.flattenParams with
+        | #[worker, wrapper] =>
+          done := done.push wrapper
+          let worker ← worker.simp {}
+          worker.saveMono
+          next := next.push worker
+        | out => done := done ++ out
+      todo := next
+    return done ++ todo
 
 builtin_initialize
   registerTraceClass `Compiler.flattenParams (inherited := true)
