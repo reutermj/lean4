@@ -548,6 +548,28 @@ def Folder.charOfNat (args : Array (Arg .pure)) : FolderM (Option (LetValue .pur
   if (← getPhase) < .mono then return none
   Folder.ofNat (fun v => .uint32 (Char.ofNat v).val) args
 
+/--
+Folder for `ofNat` on a signed integer type, which in the mono phase is represented by the
+unsigned type of its width: the literal is the two's complement bits. Without it, a constant such
+as `(1023 : Int32)` is a closed term, initialized once and loaded through a check each time it is
+used, which also keeps the C compiler from folding it.
+-/
+def Folder.signedOfNat (f : Nat → LitValue) (args : Array (Arg .pure)) : FolderM (Option (LetValue .pure)) := do
+  if (← getPhase) < .mono then return none
+  Folder.ofNat f args
+
+/-- Folder for `neg` on a signed integer type, in the mono phase, of a literal: see `signedOfNat`. -/
+def Folder.signedNeg (args : Array (Arg .pure)) : FolderM (Option (LetValue .pure)) := do
+  if (← getPhase) < .mono then return none
+  let #[.fvar fvarId] := args | return none
+  let some (.lit lit) ← findLetValue? (pu := .pure) fvarId | return none
+  match lit with
+  | .uint8 v => return some (.lit (.uint8 (0 - v)))
+  | .uint16 v => return some (.lit (.uint16 (0 - v)))
+  | .uint32 v => return some (.lit (.uint32 (0 - v)))
+  | .uint64 v => return some (.lit (.uint64 (0 - v)))
+  | _ => return none
+
 def Folder.toNat (args : Array (Arg .pure)) : FolderM (Option (LetValue .pure)) := do
   let #[.fvar fvarId] := args | return none
   let some (.lit lit) ← findLetValue? (pu := .pure) fvarId | return none
@@ -700,6 +722,14 @@ def conversionFolders : List (Name × Folder) := [
   (``UInt64.ofNat, Folder.ofNat (fun v => .uint64 (UInt64.ofNat v))),
   (``USize.ofNat, Folder.ofNat (fun v => .usize (UInt64.ofNat v))),
   (``Char.ofNat, Folder.charOfNat),
+  (``Int8.ofNat, Folder.signedOfNat (fun v => .uint8 (UInt8.ofNat v))),
+  (``Int16.ofNat, Folder.signedOfNat (fun v => .uint16 (UInt16.ofNat v))),
+  (``Int32.ofNat, Folder.signedOfNat (fun v => .uint32 (UInt32.ofNat v))),
+  (``Int64.ofNat, Folder.signedOfNat (fun v => .uint64 (UInt64.ofNat v))),
+  (``Int8.neg, Folder.signedNeg),
+  (``Int16.neg, Folder.signedNeg),
+  (``Int32.neg, Folder.signedNeg),
+  (``Int64.neg, Folder.signedNeg),
   (``UInt8.ofNatLT, Folder.ofNatLT (fun v => .uint8 (UInt8.ofNat v))),
   (``UInt16.ofNatLT, Folder.ofNatLT (fun v => .uint16 (UInt16.ofNat v))),
   (``UInt32.ofNatLT, Folder.ofNatLT (fun v => .uint32 (UInt32.ofNat v))),
