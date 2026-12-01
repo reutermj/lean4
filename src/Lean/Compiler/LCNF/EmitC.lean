@@ -126,6 +126,13 @@ structure Context where
   written, which is not used after the write (`planInPlaceWrites`).
   -/
   inPlace : FVarIdHashSet := {}
+  /-- Whether the current function returns its result through `_ret` (`usesRefABI`). -/
+  retByRef : Bool := false
+  /--
+  Arguments passed by pointer that the caller copies first, as calls and the variables:
+  those the caller still uses after the call, which the callee may write in place.
+  -/
+  refCopies : Std.HashSet (FVarId × FVarId) := {}
 
 structure State where
   buf : String := ""
@@ -462,6 +469,25 @@ def paramsWithoutVoid (ps : Array (Param .impure)) :=
 def paramsWithoutErased (ps : Array (Param .impure)) :=
   ps.filter (!·.type.isErased)
 
+/-- Struct values over this many bytes are passed to and returned from Lean functions by pointer. -/
+def byRefMinSize : Nat := 16
+
+def isByRef (ty : Expr) : Bool :=
+  match ty.struct? with
+  | some (_, size) => size > byRefMinSize
+  | none => false
+
+/--
+Whether calls to `sig` pass struct parameters over `byRefMinSize` bytes as pointers, which the
+callee may write in place, and return such a result through a pointer `_ret` first: C would copy
+them in and out on every call. Only for Lean functions with parameters: C code calls extern and
+exported functions with their declared types, and the interpreter calls the boxed versions.
+-/
+def usesRefABI (env : Environment) (sig : Signature .impure) : Bool :=
+  !sig.params.isEmpty && (getExternAttrData? env sig.name).isNone &&
+    (getExportNameFor? env sig.name).isNone &&
+    (isByRef sig.type || sig.params.any (isByRef ·.type))
+
 def emitFnDecls : EmitM Unit := do
   (← getOtherModuleDecls).forM fun sig => do
     match getExternNameFor (← getEnv) `c sig.name with
@@ -510,7 +536,9 @@ where
         emit "LEAN_EXPORT "
     else if !isExternal then
       emit "LEAN_EXPORT "
-    emit <| sig.type.toCType ++ " " ++ cppBaseName
+    let refABI := usesRefABI env sig
+    let retRef := refABI && isByRef sig.type
+    emit <| (if retRef then "void" else sig.type.toCType) ++ " " ++ cppBaseName
     unless ps.isEmpty do
       emit "("
       -- We omit void parameters, note that they are guaranteed not to occur in boxed functions
@@ -520,9 +548,13 @@ where
       if ps.size > closureMaxArgs && isBoxedName sig.name then
         emit "lean_object**"
       else
+        if retRef then
+          emit sig.type.toCType; emit "*"
+          if ps.size > 0 then emit ", "
         ps.size.forM fun i _ => do
           if i > 0 then emit ", "
           emit ps[i].type.toCType
+          if refABI && isByRef ps[i].type then emit "*"
       emit ")"
     emitLn ";"
 
@@ -644,6 +676,41 @@ where
               let name ← getBinderName src
               modifyLCtx fun lctx => lctx.addLetDecl { decl with binderName := name }
               acc := acc.insert decl.fvarId
+      go k jps acc
+    | .jp decl k => go k jps (← go decl.value jps acc)
+    | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+    | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => go k jps acc
+    | .cases c => c.alts.foldlM (init := acc) fun acc alt => go alt.getCode jps acc
+    | .return .. | .jmp .. | .unreach .. => return acc
+
+/--
+The arguments passed by pointer (`usesRefABI`) that each call in `code` copies first: those whose
+variable, or a variable sharing its C variable (`planInPlaceWrites`), the code after the call uses,
+since the callee may write them in place, and a variable passed twice.
+-/
+partial def planRefCopies (code : Code .impure) : EmitM (Std.HashSet (FVarId × FVarId)) := do
+  let jps := collectJps code
+  go code jps {}
+where
+  go (code : Code .impure) (jps : FVarIdMap (Code .impure)) (acc : Std.HashSet (FVarId × FVarId)) :
+      EmitM (Std.HashSet (FVarId × FVarId)) := do
+    match code with
+    | .let decl k =>
+      let mut acc := acc
+      if let .fap fn args := decl.value then
+        if let some sig ← getImpureSignature? fn then
+          if usesRefABI (← getEnv) sig && !(← isTailCall code) then
+            let mut usedNames : Std.HashSet Name := {}
+            for x in (usedFrom jps k).toList do
+              usedNames := usedNames.insert (← getBinderName x)
+            let mut passed : Std.HashSet Name := {}
+            for p in sig.params, a in args do
+              if isByRef p.type then
+                if let .fvar x := a then
+                  let name ← getBinderName x
+                  if usedNames.contains name || passed.contains name then
+                    acc := acc.insert (decl.fvarId, x)
+                  passed := passed.insert name
       go k jps acc
     | .jp decl k => go k jps (← go decl.value jps acc)
     | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
@@ -798,6 +865,8 @@ where
             return
     let some sig ← getImpureSignature? fn | unreachable!
     let ps := sig.params
+    if usesRefABI (← getEnv) sig then
+      return ← emitRefCall fn sig args
     withEmitAssignment do
       match getExternAttrData? (← getEnv) fn |>.bind (getExternEntryFor · `c) with
       | some (.standard _ fn) =>
@@ -821,6 +890,32 @@ where
               |>.unzip
           emit "("; emitArgs args; emit ")"
       | _ => throwError s!"failed to emit extern application '{fn}'"
+
+  /-- A call passing large struct values by pointer (`usesRefABI`). -/
+  emitRefCall (fn : Name) (sig : Signature .impure) (args : Array (Arg .impure)) : EmitM Unit := do
+    let (ps, args) := sig.params.zip args |>.filter (fun (p, _) => !p.type.isVoid) |>.unzip
+    let copies := (← read).refCopies
+    emit "{ "
+    let mut cargs := #[]
+    if isByRef sig.type then
+      cargs := cargs.push s!"&{← EmitToString.toEmitString decl.binderName}"
+    for h : i in *...ps.size do
+      let p := ps[i]
+      match args[i]! with
+      | .fvar x =>
+        if isByRef p.type then
+          let name ← EmitToString.toEmitString x
+          if copies.contains (decl.fvarId, x) then
+            emit p.type.toCType; emit s!" _c{i} = {name}; "
+            cargs := cargs.push s!"&_c{i}"
+          else
+            cargs := cargs.push s!"&{name}"
+        else
+          cargs := cargs.push (← EmitToString.toEmitString x)
+      | .erased => cargs := cargs.push "lean_box(0)"
+    unless isByRef sig.type do
+      emitLhs decl.binderName
+    emitCName fn; emit "("; emit (", ".intercalate cargs.toList); emitLn "); }"
 
   emitPap (fn : Name) (args : Array (Arg .impure)) : EmitM Unit := do
     let some sig ← getImpureSignature? fn | unreachable!
@@ -1080,7 +1175,10 @@ where
             emitCode k
 
   emitReturn (fvarId : FVarId) : EmitM Unit := do
-    emit "return "; emit fvarId; emitLn ";"
+    if (← read).retByRef then
+      emit "*_ret = "; emit fvarId; emitLn "; return;"
+    else
+      emit "return "; emit fvarId; emitLn ";"
 
   emitJmp (fvarId : FVarId) (args : Array (Arg .impure)) : EmitM Unit := do
     let some jpDecl ← findFunDecl? (pu := .impure) fvarId | unreachable!
@@ -1130,7 +1228,11 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       -- make the symbol visible to the interpreter for native execution
       emit "LEAN_EXPORT "
 
-    emit decl.type.toCType; emit " "
+    let refABI := usesRefABI env decl.toSignature
+    let retRef := refABI && isByRef decl.type
+    -- Parameters passed by pointer: their names stand for what the pointer points to.
+    let refParams := if refABI then (paramsWithoutVoid ps).filter (isByRef ·.type) else #[]
+    emit (if retRef then "void" else decl.type.toCType); emit " "
 
     if ps.isEmpty then
       emitCInitName decl.name
@@ -1142,23 +1244,35 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       if ps.size > closureMaxArgs && isBoxedName decl.name then
         emit "lean_object** _args"
       else
+        if retRef then
+          emit decl.type.toCType; emit "* _ret"
+          if ps.size > 0 then emit ", "
         ps.size.forM fun i _ => do
           if i > 0 then emit ", "
           let p := ps[i]
-          emit p.type.toCType; emit " "; emit p.binderName
+          if refABI && isByRef p.type then
+            emit p.type.toCType; emit "* "; emit p.binderName; emit "ref"
+          else
+            emit p.type.toCType; emit " "; emit p.binderName
       emit ")"
 
     withEmitBlock do
+      for p in refParams do
+        emit "#define "; emit p.binderName; emit " (*"; emit p.binderName; emitLn "ref)"
       if ps.size > closureMaxArgs && isBoxedName decl.name then
         ps.size.forM fun i _ => do
           let p := ps[i]
           emit "lean_object* "; emit p.binderName; emit " = _args["; emit i; emitLn "];"
       -- goto marker for tail recursion
       emitLn "_start:"
-      withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps }) do
+      withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps, retByRef := retRef }) do
         let inPlace ← planInPlaceWrites code
         withReader (fun ctx => { ctx with inPlace }) do
-          emitCode code
+          let refCopies ← planRefCopies code
+          withReader (fun ctx => { ctx with refCopies }) do
+            emitCode code
+    for p in refParams do
+      emit "#undef "; emit p.binderName; emitLn ""
     if ps.isEmpty && decl.type.isStruct && isClosedTermName env decl.name then
       -- `lean_struct_once` initializes a value of any size through a pointer to it.
       let initName ← toCInitName decl.name
