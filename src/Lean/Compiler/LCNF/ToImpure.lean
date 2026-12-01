@@ -140,6 +140,18 @@ def unboxedTupleFields? (type : Expr) : CoreM (Option (Name × Array (Expr × Na
   let some (fields, size, _) ← unboxedTupleLayout type.getAppArgs | return none
   return some (name, fields, size)
 
+
+/--
+The conversion `f` (`uarrToArray`, `uarrOfArray`) for an `[unboxed_array]`'s elements, and a let
+of its last argument: the element kind, or for `[unboxed_struct]` elements the `S` variant and
+their size.
+-/
+def elemKindArg (f : Name) (info : UnboxedArrayInfo) : CompilerM (Name × LetDecl .impure) := do
+  if info.kind == 6 then
+    let es ← mkLetDecl `_es ImpureType.usize (.lit (.usize info.elemSize.toUInt64))
+    return (f.appendAfter "S", es)
+  return (f, ← mkLetDecl `_kind ImpureType.uint8 (.lit (.uint8 info.kind.toUInt8)))
+
 mutual
 
 partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .impure) := do
@@ -288,7 +300,7 @@ where
   unboxedArrayCall (f : Name) (info : UnboxedArrayInfo) (arg : Arg .impure) (type : Expr) :
       ToImpureM (Code .impure) := do
     let n ← mkLetDecl `_n ImpureType.usize (.lit (.usize info.length.toUInt64))
-    let kind ← mkLetDecl `_kind ImpureType.uint8 (.lit (.uint8 info.kind.toUInt8))
+    let (f, kind) ← elemKindArg f info
     let decl := ⟨decl.fvarId, decl.binderName, type,
       .fap f #[.erased, .erased, arg, .fvar n.fvarId, .fvar kind.fvarId]⟩
     return .let n (.let kind (← continueLet decl))
@@ -373,10 +385,9 @@ partial def Code.toImpure (c : Code .pure) : ToImpureM (Code .impure) := do
         for p in ps[1...*] do addSubst p.fvarId .erased
         let some p := ps[0]? | k.toImpure
         let n ← mkLetDecl `_n ImpureType.usize (.lit (.usize info.length.toUInt64))
-        let kind ← mkLetDecl `_kind ImpureType.uint8 (.lit (.uint8 info.kind.toUInt8))
+        let (f, kind) ← elemKindArg `Lean.Compiler.uarrToArray info
         let decl : LetDecl .impure := ⟨p.fvarId, p.binderName, ImpureType.object,
-          .fap `Lean.Compiler.uarrToArray #[.erased, .erased, .fvar discr, .fvar n.fvarId,
-            .fvar kind.fvarId]⟩
+          .fap f #[.erased, .erased, .fvar discr, .fvar n.fvarId, .fvar kind.fvarId]⟩
         modifyLCtx fun lctx => lctx.addLetDecl decl
         return .let n (.let kind (.let decl (← k.toImpure)))
     else if (← nameToImpureType c.typeName).isStruct then

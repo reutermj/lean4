@@ -85,4 +85,27 @@ value holding it, for the interpreter. -/
 @[extern "lean_uarr_set_f64"] unsafe def uarrSetF64 {S : Type} (s : @& S) (n i : USize) (v : Float) : S :=
   unsafeCast (s, n, i, v)
 
+/-!
+Elements that are `[unboxed_struct]`s (`kind` 6), of `esize` bytes each. The interpreter boxes an
+element as the constructor object of its scalars, as compiled code boxes the structure.
+-/
+
+/-- The bytes of the first `n` elements of `a` as an `[unboxed_array]`, zero past its end. -/
+@[extern "lean_uarr_of_array_struct"] unsafe def uarrOfArrayS {S E : Type} (a : @& Array E) (n : USize)
+    (esize : USize) : S :=
+  unsafeCast (a, n, esize)
+
+/-- The `n` elements of an `[unboxed_array]` as an `Array`. -/
+@[extern "lean_uarr_to_array_struct"] unsafe def uarrToArrayS {S E : Type} (s : @& S) (n : USize)
+    (esize : USize) : Array E :=
+  unsafeCast (s, n, esize)
+
+@[extern "lean_uarr_get_struct"] unsafe def uarrGetS {S E : Type} (s : @& S) (i : USize)
+    (esize : USize) : E :=
+  unsafeCast (s, i, esize)
+
+@[extern "lean_uarr_set_struct"] unsafe def uarrSetS {S E : Type} (s : @& S) (n i : USize) (v : @& E)
+    (esize : USize) : S :=
+  unsafeCast (s, n, i, v, esize)
+
 end Lean.Compiler

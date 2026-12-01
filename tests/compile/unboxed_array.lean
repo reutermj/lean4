@@ -47,6 +47,34 @@ the value (polymorphic code, the interpreter) copies the bytes. -/
     i := i + 1
   return a
 
+/-- Elements that are `[unboxed_struct]`s. -/
+@[unboxed_struct] structure Pt where
+  x : Int32
+  y : Int32
+  deriving Inhabited
+
+@[unboxed_array] structure Pts where
+  data : Array Pt
+  size_eq : data.size = 5
+
+@[inline] def Pts.get (a : Pts) (i : UInt32) : Pt :=
+  if h : i.toNat < 5 then a.data[i.toNat]'(by rw [a.size_eq]; exact h) else default
+@[inline] def Pts.set (a : Pts) (i : UInt32) (v : Pt) : Pts :=
+  if h : i.toNat < 5 then ⟨a.data.set i.toNat v (by rw [a.size_eq]; exact h), by simp [a.size_eq]⟩
+  else a
+
+@[noinline] def walk (n : UInt32) : Pts := Id.run do
+  let mut a : Pts := ⟨#[⟨1, -1⟩, ⟨2, -2⟩, ⟨3, -3⟩, ⟨4, -4⟩, ⟨5, -5⟩], rfl⟩
+  let mut r : UInt32 := 0
+  while r < n do
+    let mut i : UInt32 := 0
+    while i < 5 do
+      let p := a.get i
+      a := a.set i ⟨p.x + (p.y &&& 7), p.y ^^^ p.x⟩
+      i := i + 1
+    r := r + 1
+  return a
+
 /-- A constant table, a global: read in place, and copied before a write, which must not change it. -/
 def table : U64x4 := ⟨#[3, 1, 4, 1], rfl⟩
 
@@ -72,3 +100,5 @@ def main : IO Unit := do
   let c := bytes 7
   IO.println s!"bytes: {c.get 1} {c.get 37} {c.get 299} {c.data.foldl (fun s x => s + x.toNat) 0}"
   IO.println s!"table: {lookup 10} {(bump 7).data} {(bump 8).data} {table.data}"
+  let w := walk 3
+  IO.println s!"structs: {w.data.map fun p => (p.x, p.y)} {(w.set 2 ⟨9, 9⟩).get 2 |>.x}"

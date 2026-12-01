@@ -217,7 +217,8 @@ def unboxedLayout (typeName : Name) (ctorInfo : ConstructorVal) :
     return (fields, (offset + align - 1) / align * align, align)
 
 /-- An `[unboxed_array]`'s length, its element's size in bytes and IR type, and the element kind
-the runtime's conversions take: 0 to 3 for `UInt8` to `UInt64`, 4 for `Float32`, 5 for `Float`. -/
+the runtime's conversions take: 0 to 3 for `UInt8` to `UInt64`, 4 for `Float32`, 5 for `Float`, 6
+for an `[unboxed_struct]`. -/
 public structure UnboxedArrayInfo where
   length : Nat
   elemSize : Nat
@@ -240,6 +241,7 @@ public def unboxedArrayInfo? (typeName : Name) : CoreM (Option UnboxedArrayInfo)
     let some elem := arrayType.app1? ``Array
       | throwError "`[unboxed_array]` `{typeName}`'s first field must be an `Array`"
     let elemType ← toImpureType (← toMonoType (← toLCNFType elem))
+    let env ← getEnv
     let kindSize? : Option (Nat × Nat) := match elemType with
       | .const ``UInt8 _ => some (0, 1)
       | .const ``UInt16 _ => some (1, 2)
@@ -247,10 +249,12 @@ public def unboxedArrayInfo? (typeName : Name) : CoreM (Option UnboxedArrayInfo)
       | .const ``UInt64 _ => some (3, 8)
       | .const ``Float32 _ => some (4, 4)
       | .const ``Float _ => some (5, 8)
-      | _ => none
+      | _ => match elemType.struct? with
+        | some (n, size) => if unboxedStructAttr.hasTag env n then some (6, size) else none
+        | none => none
     let some (kind, elemSize) := kindSize?
-      | throwError "`[unboxed_array]` `{typeName}`'s elements must be `UInt8` … `UInt64`, `Float32` \
-          or `Float`, or a type represented as one"
+      | throwError "`[unboxed_array]` `{typeName}`'s elements must be `UInt8` … `UInt64`, `Float32`, \
+          `Float` or an `[unboxed_struct]`, or a type represented as one"
     let sizeType ← Meta.whnfR (← fields[1]!.fvarId!.getType)
     let some (_, _, rhs) := sizeType.eq?
       | throwError "`[unboxed_array]` `{typeName}`'s second field must be `data.size = n`"

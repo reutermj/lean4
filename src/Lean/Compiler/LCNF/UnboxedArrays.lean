@@ -31,7 +31,7 @@ namespace UnboxedArrays
 /-- The suffix of the element access intrinsics for an element kind. -/
 def kindSuffix (kind : Nat) : String :=
   match kind with
-  | 0 => "U8" | 1 => "U16" | 2 => "U32" | 3 => "U64" | 4 => "F32" | _ => "F64"
+  | 0 => "U8" | 1 => "U16" | 2 => "U32" | 3 => "U64" | 4 => "F32" | 5 => "F64" | _ => "S"
 
 def getName (info : UnboxedArrayInfo) : Name :=
   `Lean.Compiler ++ Name.mkSimple ("uarrGet" ++ kindSuffix info.kind)
@@ -64,6 +64,10 @@ def toUSize (i : Arg .pure) (isUSize : Bool) : CompilerM (Array (LetDecl .pure) 
   let d ← mkLetDecl `_i (mkConst ``USize) (.const ``USize.ofNat [] #[i])
   return (#[d], .fvar d.fvarId)
 
+/-- A let binding the size of an `[unboxed_struct]` element, which `uarrGetS`/`uarrSetS` take. -/
+def elemSizeDecl (info : UnboxedArrayInfo) : CompilerM (LetDecl .pure) :=
+  mkLetDecl `_es (mkConst ``USize) (.lit (.usize info.elemSize.toUInt64))
+
 def prependLets (decls : Array (LetDecl .pure)) (k : Code .pure) : Code .pure :=
   decls.foldr (init := k) fun d c => .let d c
 
@@ -84,6 +88,10 @@ def visitLet (decl : LetDecl .pure) : M (Array (LetDecl .pure) × LetDecl .pure)
   | .const ``Array.getInternal _ #[_, a, i, _] | .const ``Array.uget _ #[_, a, i, _] =>
     let some f := field? a | return (#[], decl)
     let (lets, iu) ← toUSize i (decl.value matches .const ``Array.uget ..)
+    if f.info.kind == 6 then
+      let es ← elemSizeDecl f.info
+      return (lets.push es, ← decl.updateValue
+        (.const (getName f.info) [] #[.erased, .erased, .fvar f.struct, iu, .fvar es.fvarId]))
     return (lets, ← decl.updateValue (.const (getName f.info) [] #[.erased, .fvar f.struct, iu]))
   | .const ``Array.set _ #[_, a, i, v, _] | .const ``Array.uset _ #[_, a, i, v, _] =>
     if let some f := field? a then
@@ -101,6 +109,11 @@ def visitLet (decl : LetDecl .pure) : M (Array (LetDecl .pure) × LetDecl .pure)
       if e.field.typeName == ctorVal.induct then
         let n ← mkLetDecl `_n (mkConst ``USize) (.lit (.usize e.field.info.length.toUInt64))
         let (lets, iu) ← toUSize e.index e.indexIsUSize
+        if e.field.info.kind == 6 then
+          let es ← elemSizeDecl e.field.info
+          let value := .const (setName e.field.info) []
+            #[.erased, .erased, .fvar e.field.struct, .fvar n.fvarId, iu, e.value, .fvar es.fvarId]
+          return ((lets.push n).push es, ← decl.updateValue value)
         let value := .const (setName e.field.info) []
           #[.erased, .fvar e.field.struct, .fvar n.fvarId, iu, e.value]
         return (lets.push n, ← decl.updateValue value)

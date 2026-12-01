@@ -37,4 +37,24 @@ def isUnboxedArrayAccess (f : Name) : Bool :=
   | .str `Lean.Compiler s => s.startsWith "uarrGet" || s.startsWith "uarrSet"
   | _ => false
 
+/--
+The array, index and, for a write, value arguments of an element access `f` applied to `args`:
+after the type arguments, `s i` for a read and `s n i v` for a write. Accesses to `[unboxed_struct]`
+elements (`uarrGetS`, `uarrSetS`) take the element type as a second type argument and the element's
+size last.
+-/
+def unboxedArrayAccessArgs? (f : Name) (args : Array α) : Option (α × α × Option α) :=
+  match f with
+  | .str `Lean.Compiler s =>
+    if s == "uarrGetS" then
+      match args with | #[_, _, a, i, _] => some (a, i, none) | _ => none
+    else if s == "uarrSetS" then
+      match args with | #[_, _, a, _, i, v, _] => some (a, i, some v) | _ => none
+    else if s.startsWith "uarrGet" then
+      match args with | #[_, a, i] => some (a, i, none) | _ => none
+    else if s.startsWith "uarrSet" then
+      match args with | #[_, a, _, i, v] => some (a, i, some v) | _ => none
+    else none
+  | _ => none
+
 end Lean.Compiler.LCNF

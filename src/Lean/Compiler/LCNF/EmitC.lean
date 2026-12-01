@@ -138,6 +138,11 @@ structure Context where
   than a copy of it, and are never written in place.
   -/
   globalReads : FVarIdHashSet := {}
+  /--
+  Variables renamed to the join point parameter they are passed to (`planInPlaceWrites`), which
+  are therefore not declared themselves.
+  -/
+  coalesced : FVarIdHashSet := {}
 
 structure State where
   buf : String := ""
@@ -609,7 +614,9 @@ partial def findWrite (x : FVarId) (code : Code .impure) : Option FVarId :=
   | .let decl k =>
     if decl.fvarId == x then
       match decl.value with
-      | .fap _ args => match args[1]? with | some (Arg.fvar src) => some src | _ => none
+      | .fap f args => match unboxedArrayAccessArgs? f args with
+        | some (Arg.fvar src, _, some _) => some src
+        | _ => none
       | _ => none
     else findWrite x k
   | .jp decl k => (findWrite x decl.value).or (findWrite x k)
@@ -656,29 +663,100 @@ where
     | .cases c => c.alts.foldlM (init := acc) fun acc alt => go alt.getCode acc
     | .return .. | .jmp .. | .unreach .. => return acc
 
+/-- The code after each join point's declaration in `code`: where the jumps to it are. -/
+partial def collectJpConts (code : Code .impure) (acc : FVarIdMap (Code .impure) := {}) :
+    FVarIdMap (Code .impure) :=
+  match code with
+  | .jp decl k => collectJpConts k (collectJpConts decl.value (acc.insert decl.fvarId k))
+  | .let _ k | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => collectJpConts k acc
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => collectJpConts alt.getCode acc
+  | .return .. | .jmp .. | .unreach .. => acc
+
+/-- The variables `code` binds: its lets and join point parameters. -/
+partial def boundIn (code : Code .impure) (acc : FVarIdHashSet := {}) : FVarIdHashSet :=
+  match code with
+  | .let decl k => boundIn k (acc.insert decl.fvarId)
+  | .jp decl k =>
+    boundIn k (boundIn decl.value (decl.params.foldl (init := acc) (·.insert ·.fvarId)))
+  | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => boundIn k acc
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => boundIn alt.getCode acc
+  | .return .. | .jmp .. | .unreach .. => acc
+
+/-- Gives the variable `x` the C name of `name`'s variable. -/
+def renameBinder (x : FVarId) (name : Name) : EmitM Unit :=
+  modifyLCtx fun lctx =>
+    if let some p := lctx.paramsImpure[x]? then lctx.addParam (pu := .impure) { p with binderName := name }
+    else if let some d := lctx.letDeclsImpure[x]? then lctx.addLetDecl { d with binderName := name }
+    else lctx
+
+/-- `code` with each let's binder name the one its variable has now: planning renames variables
+that share a C variable (`planInPlaceWrites`), and a let's statement is emitted from its binder. -/
+partial def syncBinderNames (code : Code .impure) : EmitM (Code .impure) := do
+  match code with
+  | .let decl k =>
+    let name ← getBinderName decl.fvarId
+    let decl := if name == decl.binderName then decl else { decl with binderName := name }
+    return .let decl (← syncBinderNames k)
+  | .jp decl k =>
+    let decl ← decl.updateValue (← syncBinderNames decl.value)
+    return code.updateFun! decl (← syncBinderNames k)
+  | .cases c =>
+    let alts ← c.alts.mapMonoM fun alt => return alt.updateCode (← syncBinderNames alt.getCode)
+    return code.updateAlts! alts
+  | .del fvarId k info => return .del fvarId (← syncBinderNames k) info
+  | .dec fvarId n check persistent objs? k info =>
+    return .dec fvarId n check persistent objs? (← syncBinderNames k) info
+  | .inc fvarId n check persistent k info => return .inc fvarId n check persistent (← syncBinderNames k) info
+  | .setTag fvarId cidx k info => return .setTag fvarId cidx (← syncBinderNames k) info
+  | .sset fvarId i offset y ty k info => return .sset fvarId i offset y ty (← syncBinderNames k) info
+  | .uset fvarId i y k info => return .uset fvarId i y (← syncBinderNames k) info
+  | .oset fvarId i y k info => return .oset fvarId i y (← syncBinderNames k) info
+  | .fun .. | .return .. | .jmp .. | .unreach .. => return code
+
 /--
 The element writes `x := uarrSet* s n i v` on an `[unboxed_array]` value `s` that nothing reads
 afterwards, neither the code after it nor a join point it may jump to: they are done on `s`
 itself, which `x` then names. Otherwise each write would copy the whole array, as C would for
 `t = s; t[i] = v;`.
 -/
-partial def planInPlaceWrites (code : Code .impure) : EmitM FVarIdHashSet := do
+partial def planInPlaceWrites (code : Code .impure) : EmitM (FVarIdHashSet × FVarIdHashSet) := do
   let jps := collectJps code
   let writes ← go code jps {}
   planJpParams code jps writes
 where
   /--
-  A join point's array parameter that every jump passes the same function parameter `r`, which its
-  body does not otherwise use, is `r`: jumping to it then copies nothing.
+  A join point's struct parameter `p` that every jump passes the same value `r` (or a write done in
+  place on it), which its body does not otherwise use, shares `r`'s C variable: jumping to it then
+  copies nothing, where a loop body would copy a whole array at each join. `p` takes `r`'s name
+  when `r` is a function parameter; `r`, and each variable sharing its C variable, takes `p`'s
+  when `r` is bound after the join point, where `p` is in scope (the second set).
   -/
   planJpParams (code : Code .impure) (jps : FVarIdMap (Code .impure)) (acc : FVarIdHashSet) :
-      EmitM FVarIdHashSet := do
+      EmitM (FVarIdHashSet × FVarIdHashSet) := do
     let params := (← read).currParams.map (·.fvarId)
-    let mut acc := acc
+    let conts := collectJpConts code
+    let all := boundIn code
+    -- Each variable's C variable, by name: in-place writes share their array's.
+    let nameOf (x : FVarId) : EmitM Name := getBinderName x
+    -- The scope of a join point parameter: the code after its join point's declaration.
+    let mut scopeOf : FVarIdMap FVarIdHashSet := {}
+    -- Union-find over C variable names: an edge joins a parameter and the value every jump to it
+    -- passes, when its join point's body does not otherwise use that value.
+    let mut parent : Std.HashMap Name Name := {}
+    let find (parent : Std.HashMap Name Name) (n : Name) : Name := Id.run do
+      let mut n := n
+      for _ in [0:1000] do
+        match parent[n]? with
+        | some m => if m == n then return n else n := m
+        | none => return n
+      return n
     for (jp, argss) in (collectJumps code {}).toList do
       let some jpDecl ← findFunDecl? (pu := .impure) jp | continue
       let some body := jps.get? jp | continue
       let used := body.collectUsed
+      let scope := (conts.get? jp).map boundIn |>.getD {}
       for h : i in *...jpDecl.params.size do
         let p := jpDecl.params[i]
         unless p.type.isStruct do continue
@@ -687,24 +765,46 @@ where
           | _ => none
         let some r := roots[0]? | continue
         unless roots.size == argss.size && roots.all (· == r) do continue
-        unless params.contains r && !used.contains r do continue
-        let name ← getBinderName r
-        modifyLCtx fun lctx => lctx.addParam (pu := .impure) { p with binderName := name }
-        acc := acc.insert p.fvarId
-    return acc
+        if used.contains r || (← read).globalReads.contains r then continue
+        unless params.contains r || scope.contains r do continue
+        scopeOf := scopeOf.insert p.fvarId scope
+        let a := find parent (← nameOf p.fvarId)
+        let b := find parent (← nameOf r)
+        if a != b then parent := parent.insert b a
+    -- Each class's name: its function parameter's, or its join point parameter's whose scope holds
+    -- every other member, so that it is declared where all of them are visible.
+    let mut members : Std.HashMap Name (Array FVarId) := {}
+    for x in params ++ all.toList do
+      let n ← nameOf x
+      if parent.contains n || parent.toList.any (·.2 == n) then
+        members := members.alter (find parent n) fun ms? => some ((ms?.getD #[]).push x)
+    let mut coalesced : FVarIdHashSet := {}
+    for (_, ms) in members.toList do
+      let ps := ms.filter params.contains
+      let rep? : Option FVarId ←
+        if ps.size > 1 then pure none
+        else if let some q := ps[0]? then pure (some q)
+        else pure <| ms.find? fun m => (scopeOf.get? m).any fun sc =>
+          ms.all fun x => x == m || sc.contains x
+      let some rep := rep? | continue
+      let repName ← nameOf rep
+      for x in ms do
+        if x != rep && !params.contains x then
+          renameBinder x repName
+          coalesced := coalesced.insert x
+    return (acc, coalesced)
   go (code : Code .impure) (jps : FVarIdMap (Code .impure)) (acc : FVarIdHashSet) :
       EmitM FVarIdHashSet := do
     match code with
     | .let decl k =>
       let mut acc := acc
-      if let .fap (.str `Lean.Compiler f) args := decl.value then
-        if f.startsWith "uarrSet" then
-          if let some (Arg.fvar src) := args[1]? then
-            if (← getType src).isStruct && !(usedFrom jps k).contains src &&
-                !(← read).globalReads.contains src then
-              let name ← getBinderName src
-              modifyLCtx fun lctx => lctx.addLetDecl { decl with binderName := name }
-              acc := acc.insert decl.fvarId
+      if let .fap f args := decl.value then
+        if let some (Arg.fvar src, _, some _) := unboxedArrayAccessArgs? f args then
+          if (← getType src).isStruct && !(usedFrom jps k).contains src &&
+              !(← read).globalReads.contains src then
+            let name ← getBinderName src
+            modifyLCtx fun lctx => lctx.addLetDecl { decl with binderName := name }
+            acc := acc.insert decl.fvarId
       go k jps acc
     | .jp decl k => go k jps (← go decl.value jps acc)
     | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
@@ -756,13 +856,16 @@ where
     | .let decl k =>
       if ← isTailCall code then
         return didChange
-      else if (← read).inPlace.contains decl.fvarId || (← read).globalReads.contains decl.fvarId then
+      else if (← read).inPlace.contains decl.fvarId || (← read).globalReads.contains decl.fvarId ||
+          (← read).coalesced.contains decl.fvarId then
         go k didChange
       else
         declareVar decl.binderName decl.type
         go k true
     | .jp decl k =>
-      let ps := decl.params.filter (!(← read).inPlace.contains ·.fvarId)
+      let ctx ← read
+      let ps := decl.params.filter fun p =>
+        !ctx.inPlace.contains p.fvarId && !ctx.coalesced.contains p.fvarId
       declareParams ps
       go k (didChange || !ps.isEmpty)
     | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
@@ -884,21 +987,20 @@ where
       emit "#define "; emit decl.binderName; emitLn s!" ({cname})"
       return
     -- An element of an `[unboxed_array]` value, read or written in place.
-    if isUnboxedArrayAccess fn then
-      if let some (Arg.fvar s) := args[1]? then
-        if (← getType s).isStruct then
-          if let #[_, _, i] := args then
-            emit "memcpy(&"; emit decl.binderName; emit ", "; emit s; emit ".data + "; emit i
-            emit " * sizeof("; emit decl.binderName; emit "), sizeof("; emit decl.binderName
-            emitLn "));"
-            return
-          if let #[_, _, _, i, v] := args then
-            unless (← read).inPlace.contains decl.fvarId do
-              emit decl.binderName; emit " = "; emit s; emitLn ";"
-            -- An in-place write's result names the array written (`planInPlaceWrites`).
-            emit "memcpy("; emit decl.fvarId; emit ".data + "; emit i; emit " * sizeof("; emit v
-            emit "), &"; emit v; emit ", sizeof("; emit v; emitLn "));"
-            return
+    if let some (Arg.fvar s, i, v?) := unboxedArrayAccessArgs? fn args then
+      if (← getType s).isStruct then
+        if v?.isNone then
+          emit "memcpy(&"; emit decl.binderName; emit ", "; emit s; emit ".data + "; emit i
+          emit " * sizeof("; emit decl.binderName; emit "), sizeof("; emit decl.binderName
+          emitLn "));"
+          return
+        if let some v := v? then
+          unless (← read).inPlace.contains decl.fvarId do
+            emit decl.binderName; emit " = "; emit s; emitLn ";"
+          -- An in-place write's result names the array written (`planInPlaceWrites`).
+          emit "memcpy("; emit decl.fvarId; emit ".data + "; emit i; emit " * sizeof("; emit v
+          emit "), &"; emit v; emit ", sizeof("; emit v; emitLn "));"
+          return
     let some sig ← getImpureSignature? fn | unreachable!
     let ps := sig.params
     if usesRefABI (← getEnv) sig then
@@ -1223,7 +1325,10 @@ where
       throwError "invalid jump"
     for arg in args, p in ps do
       -- A parameter that names its argument's variable (`planInPlaceWrites`) is assigned already.
-      unless (← read).inPlace.contains p.fvarId do
+      let same ← match arg with
+        | .fvar x => pure ((← getBinderName x) == (← getBinderName p.fvarId))
+        | .erased => pure false
+      unless (← read).inPlace.contains p.fvarId || same do
         emit p.fvarId; emit " = "; emit arg; emitLn ";"
     emit "goto "; emit fvarId; emitLn ";"
 
@@ -1304,8 +1409,9 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps, retByRef := retRef }) do
         let globalReads ← planGlobalReads code
         withReader (fun ctx => { ctx with globalReads }) do
-          let inPlace ← planInPlaceWrites code
-          withReader (fun ctx => { ctx with inPlace }) do
+          let (inPlace, coalesced) ← planInPlaceWrites code
+          withReader (fun ctx => { ctx with inPlace, coalesced }) do
+            let code ← syncBinderNames code
             let refCopies ← planRefCopies code
             withReader (fun ctx => { ctx with refCopies }) do
               emitCode code

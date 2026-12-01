@@ -2731,6 +2731,42 @@ extern "C" LEAN_EXPORT obj_res lean_uarr_write_scalars(b_obj_arg dst, usize off,
     return lean_box(0);
 }
 
+// `[unboxed_struct]` elements of `esize` bytes, boxed as the constructor object of their scalars.
+
+extern "C" LEAN_EXPORT obj_res lean_uarr_of_array_struct(b_obj_arg a, usize n, usize esize) {
+    obj_res r = lean_alloc_sarray(1, n * esize, n * esize);
+    uint8 * d = lean_sarray_cptr(r);
+    memset(d, 0, n * esize);
+    usize sz = lean_array_size(a);
+    for (usize i = 0; i < n && i < sz; i++)
+        memcpy(d + i * esize, lean_ctor_scalar_cptr(lean_array_get_core(a, i)), esize);
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uarr_to_array_struct(b_obj_arg s, usize n, usize esize) {
+    obj_res r = lean_alloc_array(n, n);
+    for (usize i = 0; i < n; i++) {
+        object * e = lean_alloc_ctor(0, 0, esize);
+        memcpy(lean_ctor_scalar_cptr(e), lean_sarray_cptr(s) + i * esize, esize);
+        lean_array_cptr(r)[i] = e;
+    }
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uarr_get_struct(b_obj_arg s, usize i, usize esize) {
+    object * e = lean_alloc_ctor(0, 0, esize);
+    memcpy(lean_ctor_scalar_cptr(e), lean_sarray_cptr(s) + i * esize, esize);
+    return e;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uarr_set_struct(b_obj_arg s, usize n, usize i, b_obj_arg v, usize esize) {
+    obj_res r = lean_alloc_sarray(1, n * esize, n * esize);
+    uint8 * d = lean_sarray_cptr(r);
+    memcpy(d, lean_sarray_cptr(s), n * esize);
+    memcpy(d + i * esize, lean_ctor_scalar_cptr(v), esize);
+    return r;
+}
+
 #define LEAN_UARR_ACCESS(SUFFIX, T)                                                        \
 extern "C" LEAN_EXPORT T lean_uarr_get_##SUFFIX(b_obj_arg s, usize i) {                    \
     T v;                                                                                   \

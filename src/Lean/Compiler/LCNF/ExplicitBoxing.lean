@@ -320,10 +320,9 @@ where
     -- Element access on an `[unboxed_array]` value is compiled in place on the value (`EmitC`): its
     -- argument is not boxed for the runtime function, nor its result unboxed from one.
     if let .fap f args := decl.value then
-      if isUnboxedArrayAccess f then
-        if let some (Arg.fvar s) := args[1]? then
-          if (← getType s).isStruct then
-            return code.updateLet! decl (← k.explicitBoxing)
+      if let some (Arg.fvar s, _, _) := unboxedArrayAccessArgs? f args then
+        if (← getType s).isStruct then
+          return code.updateLet! decl (← k.explicitBoxing)
     let type ← tryCorrectLetDeclType decl.type decl.value
     let decl ← decl.update type decl.value
     let k ← k.explicitBoxing
