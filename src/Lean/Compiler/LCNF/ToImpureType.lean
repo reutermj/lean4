@@ -42,7 +42,7 @@ Marks a structure whose fields are all scalars to be passed and stored by value,
 instead of as a heap-allocated constructor object.
 -/
 @[builtin_doc]
-builtin_initialize unboxedStructAttr : TagAttribute ←
+public builtin_initialize unboxedStructAttr : TagAttribute ←
   -- Applied before elaboration: the representation of an inductive type is computed when it is
   -- declared. Its shape is checked then, by `unboxedStructType`.
   registerTagAttribute `unboxed_struct
@@ -72,6 +72,22 @@ public def hasTrivialImpureStructure? (declName : Name) : CoreM (Option TrivialS
   Irrelevant.hasTrivialStructure? impureTrivialStructureInfoExt declName
 
 /--
+The number of words of `Lean.Compiler.UnboxedWords2` … `UnboxedWords8`, structures of `UInt64`s
+passed by value. They are recognized by name rather than by `[unboxed_struct]`, since `Init`, where
+they are declared, may be compiled by a compiler without it. (`UnboxedWords1` is a trivial
+structure, already represented by its word.)
+-/
+def unboxedWords? (name : Name) : Option Nat :=
+  match name with
+  | .str (.str (.str .anonymous "Lean") "Compiler") s =>
+    if s.startsWith "UnboxedWords" then
+      match (s.drop "UnboxedWords".length).toNat? with
+      | some k => if 2 ≤ k && k ≤ 8 then some k else none
+      | none => none
+    else none
+  | _ => none
+
+/--
 IR representations that are fixed independently of the environment: builtin scalar types and the
 compiler's pseudo-constants (`lcErased`/`lcVoid`, which are not inductives). These never need to be
 persisted in `impureTypeExt`.
@@ -89,7 +105,7 @@ def builtinImpureType? : Name → Option Expr
   -- but it has the same runtime representation as `Nat` and thus needs to be special-cased here.
   | ``Int => some ImpureType.tobject
   | ``lcVoid => some ImpureType.void
-  | _ => none
+  | name => (unboxedWords? name).map fun k => ImpureType.struct name (8 * k) 8
 
 /--
 Returns the IR (impure) type representation of `name`. Requires `compileDecls` to have been run for
@@ -399,6 +415,12 @@ Returns the runtime layout of constructor `ctorName`. Requires `compileDecls` to
 its inductive type.
 -/
 public def getCtorLayout (ctorName : Name) : CoreM CtorLayout := do
+  if let .str typeName "mk" := ctorName then
+    if let some k := unboxedWords? typeName then
+      return {
+        ctorInfo := { name := ctorName, cidx := 0, size := 0, usize := 0, ssize := 8 * k }
+        fieldInfo := (Array.range k).map fun i => .scalar 8 (8 * i) ImpureType.uint64
+      }
   let some info := ctorLayoutExt.find? (← getEnv) ctorName
     | throwError "`{ctorName}` was not compiled; `compileDecls` must run on inductive types first"
   return info

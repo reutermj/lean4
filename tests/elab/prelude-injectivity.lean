@@ -13,6 +13,14 @@ gen_injective_theorems% MacroScopesView
 gen_injective_theorems% ParserDescr
 gen_injective_theorems% SourceInfo
 gen_injective_theorems% TSyntax
+gen_injective_theorems% Compiler.UnboxedWords1
+gen_injective_theorems% Compiler.UnboxedWords2
+gen_injective_theorems% Compiler.UnboxedWords3
+gen_injective_theorems% Compiler.UnboxedWords4
+gen_injective_theorems% Compiler.UnboxedWords5
+gen_injective_theorems% Compiler.UnboxedWords6
+gen_injective_theorems% Compiler.UnboxedWords7
+gen_injective_theorems% Compiler.UnboxedWords8
 gen_injective_theorems% Macro.Context
 gen_injective_theorems% Macro.Exception
 gen_injective_theorems% Macro.Methods

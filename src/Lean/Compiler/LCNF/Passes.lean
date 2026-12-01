@@ -21,6 +21,8 @@ public import Lean.Compiler.LCNF.Visibility
 public import Lean.Compiler.LCNF.Simp
 public import Lean.Compiler.LCNF.ToImpure
 public import Lean.Compiler.LCNF.FlattenParams
+public import Lean.Compiler.LCNF.HoistInvariants
+public import Lean.Compiler.LCNF.FlattenResult
 public import Lean.Compiler.LCNF.PushProj
 public import Lean.Compiler.LCNF.ResetReuse
 public import Lean.Compiler.LCNF.SimpCase
@@ -128,6 +130,8 @@ def builtinPassManager : PassManager := {
     floatLetIn (phase := .mono) (occurrence := 1),
     reduceArity,
     flattenParams,
+    hoistInvariants,
+    flattenResult,
     commonJoinPointArgs,
     simp (occurrence := 4) (phase := .mono),
     floatLetIn (phase := .mono) (occurrence := 2),
