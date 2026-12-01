@@ -8,6 +8,7 @@ Author: Leonardo de Moura
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <limits.h>
 #include <float.h>
 
@@ -3368,8 +3369,23 @@ static inline size_t lean_float_to_isize(double a) {
         return (size_t)result;
     }
 }
-LEAN_EXPORT double lean_float_of_bits(uint64_t u);
-LEAN_EXPORT uint64_t lean_float_to_bits(double d);
+/* Inline, so that converting a `Float` to its bits and back costs no call. `NaN`s are canonical:
+   the logical model has a single `NaN`, 0x7ff8000000000000. */
+static inline double lean_float_of_bits(uint64_t u) {
+    double d;
+    memcpy(&d, &u, sizeof(d));
+    if (d != d) {
+        uint64_t q = 0x7ff8000000000000ULL;
+        memcpy(&d, &q, sizeof(d));
+    }
+    return d;
+}
+static inline uint64_t lean_float_to_bits(double d) {
+    uint64_t u;
+    if (d != d) return 0x7ff8000000000000ULL;
+    memcpy(&u, &d, sizeof(u));
+    return u;
+}
 static inline double lean_float_add(double a, double b) { return a + b; }
 static inline double lean_float_sub(double a, double b) { return a - b; }
 static inline double lean_float_mul(double a, double b) { return a * b; }
@@ -3529,8 +3545,21 @@ static inline size_t lean_float32_to_isize(float a) {
         return (size_t)result;
     }
 }
-LEAN_EXPORT float lean_float32_of_bits(uint32_t u);
-LEAN_EXPORT uint32_t lean_float32_to_bits(float d);
+static inline float lean_float32_of_bits(uint32_t u) {
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    if (f != f) {
+        uint32_t q = 0x7fc00000U;
+        memcpy(&f, &q, sizeof(f));
+    }
+    return f;
+}
+static inline uint32_t lean_float32_to_bits(float f) {
+    uint32_t u;
+    if (f != f) return 0x7fc00000U;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
 static inline float lean_float32_add(float a, float b) { return a + b; }
 static inline float lean_float32_sub(float a, float b) { return a - b; }
 static inline float lean_float32_mul(float a, float b) { return a * b; }
