@@ -56,6 +56,8 @@ structure ConfigOptions where
   hoistInvariants : Bool := true
   /-- Return structures of scalars unboxed. -/
   flattenResult : Bool := true
+  /-- Return only the parts of a result that callers in the same batch read. -/
+  liveResult : Bool := true
   deriving Inhabited
 
 register_builtin_option compiler.small : Nat := {
@@ -108,6 +110,11 @@ register_builtin_option compiler.flattenResult : Bool := {
   descr    := "(compiler) return structures of scalars unboxed"
 }
 
+register_builtin_option compiler.liveResult : Bool := {
+  defValue := true
+  descr    := "(compiler) return only the parts of a result that callers read"
+}
+
 def toConfigOptions (opts : Options) : ConfigOptions := {
   smallThreshold := compiler.small.get opts
   maxRecInline   := compiler.maxRecInline.get opts
@@ -119,6 +126,7 @@ def toConfigOptions (opts : Options) : ConfigOptions := {
   contify := compiler.contify.get opts
   hoistInvariants := compiler.hoistInvariants.get opts
   flattenResult := compiler.flattenResult.get opts
+  liveResult := compiler.liveResult.get opts
 }
 
 end Lean.Compiler.LCNF

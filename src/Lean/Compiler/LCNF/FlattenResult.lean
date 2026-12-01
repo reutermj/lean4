@@ -98,22 +98,28 @@ structure Context where
   worker : Name
   leaves : Array Leaf
   shape : Shape
+  /-- Which leaves the worker returns: those its callers read. -/
+  live : Array Bool
 
 /-- The tuple a result of `k` values is returned in. -/
 def tupleName (k : Nat) : Name := `Lean.Compiler ++ Name.mkSimple s!"UnboxedTuple{k}"
 
-def Context.single (ctx : Context) : Bool := ctx.leaves.size == 1
+def Context.liveLeaves (ctx : Context) : Array Leaf :=
+  (ctx.leaves.zip ctx.live).filterMap fun (leaf, live) => if live then some leaf else none
+
+def Context.single (ctx : Context) : Bool := ctx.liveLeaves.size == 1
 
 /-- The type the worker returns: the value itself if there is one, else a tuple of them. -/
 def Context.auxType (ctx : Context) : Expr :=
-  if ctx.single then ctx.leaves[0]!.type
-  else mkAppN (.const (tupleName ctx.leaves.size) []) (ctx.leaves.map (·.type))
+  let leaves := ctx.liveLeaves
+  if leaves.size == 1 then leaves[0]!.type
+  else mkAppN (.const (tupleName leaves.size) []) (leaves.map (·.type))
 
 /-- Lets building a value of shape `shape` from the leaves in `leafVars`; the value's variable. -/
-partial def build (shape : Shape) (type : Expr) (leafVars : Array FVarId) :
+partial def build (shape : Shape) (type : Expr) (leafVars : Array (Arg .pure)) :
     StateT (Array (LetDecl .pure)) CompilerM (Arg .pure) := do
   match shape with
-  | .leaf idx => return .fvar leafVars[idx]!
+  | .leaf idx => return leafVars[idx]!
   | .unit ctor =>
     let d ← mkLetDecl `_r type (.const ctor [] #[])
     modify (·.push d)
@@ -131,17 +137,24 @@ partial def build (shape : Shape) (type : Expr) (leafVars : Array FVarId) :
     modify (·.push d)
     return .fvar d.fvarId
 
-/-- Lets turning `r`, the worker's result, back into the result `x : type`. -/
+/-- Lets turning `r`, the worker's result, back into the result `x : type`; the leaves it does not
+return are erased, which their callers never read. -/
 def rebuild (ctx : Context) (r : FVarId) (type : Expr) : CompilerM (Array (LetDecl .pure) × Arg .pure) := do
   let mut lets := #[]
   let mut vars := #[]
-  if ctx.single then
-    vars := #[r]
-  else
-    for h : i in *...ctx.leaves.size do
-      let v ← mkLetDecl `_v ctx.leaves[i].type (.proj (tupleName ctx.leaves.size) i r)
-      lets := lets.push v
-      vars := vars.push v.fvarId
+  let numLive := ctx.liveLeaves.size
+  let mut j := 0
+  for h : i in *...ctx.leaves.size do
+    if !ctx.live[i]! then
+      vars := vars.push .erased
+    else
+      if numLive == 1 then
+        vars := vars.push (.fvar r)
+      else
+        let v ← mkLetDecl `_v ctx.leaves[i].type (.proj (tupleName numLive) j r)
+        lets := lets.push v
+        vars := vars.push (.fvar v.fvarId)
+      j := j + 1
   let (arg, built) ← (build ctx.shape type vars).run #[]
   return (lets ++ built, arg)
 
@@ -151,7 +164,7 @@ def pack (ctx : Context) (x : FVarId) : CompilerM (Array (LetDecl .pure) × FVar
   let mut cache : Std.HashMap (List (Name × Nat)) FVarId := {}
   let mut decls := #[]
   let mut vars := #[]
-  for leaf in ctx.leaves do
+  for leaf in ctx.liveLeaves do
     let mut cur := x
     let mut pre := []
     for (typeName, i) in leaf.path.reverse do
@@ -166,7 +179,7 @@ def pack (ctx : Context) (x : FVarId) : CompilerM (Array (LetDecl .pure) × FVar
         cur := d.fvarId
     vars := vars.push cur
   if ctx.single then return (decls, vars[0]!)
-  let k := ctx.leaves.size
+  let k := vars.size
   let packed ← mkLetDecl `_r ctx.auxType
     (.const (tupleName k ++ `mk) [] (Array.replicate k .erased ++ vars.map (.fvar ·)))
   return (decls.push packed, packed.fvarId)
@@ -205,6 +218,116 @@ partial def rewrite (ctx : Context) (code : Code .pure) : CompilerM (Code .pure)
   | .unreach _ => return .unreach ctx.auxType
   | .jmp .. => return code
 
+structure UseState where
+  live : Array Bool
+  /-- Variables holding part of a result: the projections leading to it, innermost first. -/
+  paths : Std.HashMap FVarId (List (Name × Nat)) := {}
+  /-- Declarations returning the whole result as theirs, whose callers' reads count. -/
+  forwards : Array Name := #[]
+  /-- The declaration being visited. -/
+  current : Name := .anonymous
+
+abbrev UseM := StateM UseState
+
+/-- Marks the leaves inside the part of the result at `path` as read. -/
+def markPath (leaves : Array Leaf) (path : List (Name × Nat)) : UseM Unit :=
+  modify fun s => { s with live := s.live.mapIdx fun i live =>
+    live || (let lp := leaves[i]!.path; lp.length ≥ path.length && lp.drop (lp.length - path.length) == path) }
+
+def useFVar (leaves : Array Leaf) (x : FVarId) : UseM Unit := do
+  if let some path := (← get).paths[x]? then markPath leaves path
+
+def track (x : FVarId) (path : List (Name × Nat)) : UseM Unit :=
+  modify fun s => { s with paths := s.paths.insert x path }
+
+/--
+Marks the leaves of `self`'s result that `code` reads from results of calls to `self`: a part taken
+apart by projections and `cases` is read only where the leaves inside it are used. `self`'s own tail
+calls return its result, which reads nothing.
+-/
+partial def markUses (self : Name) (arity : Nat) (leaves : Array Leaf) (inSelf : Bool)
+    (code : Code .pure) : UseM Unit := do
+  let useArg (a : Arg .pure) : UseM Unit := match a with
+    | .fvar x => useFVar leaves x
+    | _ => pure ()
+  let isLeafPath (p : List (Name × Nat)) := leaves.any (·.path == p)
+  match code with
+  | .let decl k =>
+    match decl.value with
+    | .proj typeName i z =>
+      if let some p := (← get).paths[z]? then
+        if isLeafPath p then markPath leaves p else track decl.fvarId ((typeName, i) :: p)
+    | .const n _ args =>
+      args.forM useArg
+      if n == self then
+        if args.size == arity then
+          let tail := inSelf && match k with | .return y => y == decl.fvarId | _ => false
+          unless tail do track decl.fvarId []
+        else
+          markPath leaves []
+    | .fvar f args => useFVar leaves f; args.forM useArg
+    | _ => pure ()
+    markUses self arity leaves inSelf k
+  | .fun decl k | .jp decl k =>
+    markUses self arity leaves inSelf decl.value
+    markUses self arity leaves inSelf k
+  | .cases c =>
+    if let some p := (← get).paths[c.discr]? then
+      if isLeafPath p then
+        markPath leaves p
+      else
+        for alt in c.alts do
+          if let .alt _ params _ := alt then
+            for h : j in *...params.size do
+              track params[j].fvarId ((c.typeName, j) :: p)
+    for alt in c.alts do
+      markUses self arity leaves inSelf alt.getCode
+  | .return y =>
+    if !inSelf && (← get).paths[y]? == some [] then
+      modify fun s => { s with forwards := s.forwards.push s.current }
+    else
+      useFVar leaves y
+  | .jmp _ args => args.forM useArg
+  | .unreach _ => pure ()
+
+/--
+Which of the leaves of `decl`'s result the calls to it in `batch` read. A declaration returning the
+result as its own, such as a wrapper inlined at calls, reads what its callers read.
+-/
+partial def liveLeaves (decl : Decl .pure) (resultType : Expr) (leaves : Array Leaf)
+    (batch : Array (Decl .pure)) (visited : List Name := []) : CompilerM (Array Bool) := do
+  let all := Array.replicate leaves.size true
+  if visited.contains decl.name then return all
+  let mut s : UseState := { live := Array.replicate leaves.size false }
+  for d in batch do
+    if let .code c := d.value then
+      s := ((markUses decl.name decl.params.size leaves (d.name == decl.name) c).run
+        { s with current := d.name }).2
+  for f in s.forwards do
+    let some d := batch.find? (·.name == f) | return all
+    let .code c := d.value | return all
+    -- Only a result of the same type has the same leaves.
+    unless (← c.inferType) == resultType do return all
+    let live ← liveLeaves d resultType leaves batch (decl.name :: visited)
+    s := { s with live := s.live.zipWith (· || ·) live }
+  return s.live
+
+/-- `code` with its calls to `f` with `arity` arguments calling `g` instead. -/
+partial def redirectCalls (f g : Name) (arity : Nat) (code : Code .pure) : CompilerM (Code .pure) := do
+  match code with
+  | .let decl k =>
+    let decl ← match decl.value with
+      | .const n us args => if n == f && args.size == arity then decl.updateValue (.const g us args) else pure decl
+      | _ => pure decl
+    return code.updateLet! decl (← redirectCalls f g arity k)
+  | .fun decl k | .jp decl k =>
+    let decl ← decl.updateValue (← redirectCalls f g arity decl.value)
+    return code.updateFun! decl (← redirectCalls f g arity k)
+  | .cases c =>
+    let alts ← c.alts.mapMonoM (·.mapCodeM (redirectCalls f g arity))
+    return code.updateAlts! alts
+  | .return .. | .jmp .. | .unreach .. => return code
+
 end FlattenResult
 
 open FlattenResult Internalize
@@ -219,52 +342,95 @@ def maxUnboxedResultLeaves : Nat := 8
 /-- `LEAN_MAX_CTOR_SCALARS_SIZE`. -/
 def maxUnboxedTupleBytes : Nat := 1023
 
-def Decl.flattenResult (decl : Decl .pure) : CompilerM (Array (Decl .pure)) := do
-  let .code code := decl.value | return #[decl]
-  unless (← getConfig).flattenResult do return #[decl]
-  -- A constant is computed once, often into a static object; its result is no call's to flatten.
-  if decl.params.isEmpty then return #[decl]
-  if (getExportNameFor? (← getEnv) decl.name).isSome then return #[decl]
-  let resultType ← code.inferType
-  if isScalarType resultType then return #[decl]
-  let (some shape, leaves) ← (analyze resultType []).run #[] | return #[decl]
-  unless shape matches .struct .. do return #[decl]
-  if leaves.isEmpty || leaves.size > maxUnboxedResultLeaves then return #[decl]
-  -- Early in `Init`, the words or the conversions to and from them may not be declared yet.
-  unless (neededConsts leaves).all (← getEnv).contains do return #[decl]
+/-- Whether a worker can return `leaves`: within the tuples `Init` declares and their size. -/
+def canReturn (leaves : Array Leaf) : CompilerM Bool := do
+  if leaves.isEmpty || leaves.size > maxUnboxedResultLeaves then return false
+  -- Early in `Init`, the tuples may not be declared yet.
+  unless (neededConsts leaves).all (← getEnv).contains do return false
   -- A tuple is boxed, and kept by the interpreter, as a constructor object, whose scalars the
   -- runtime limits to `LEAN_MAX_CTOR_SCALARS_SIZE` bytes.
   if leaves.size > 1 then
-    let some (_, size, _) ← unboxedTupleLayout (leaves.map (·.type)) | return #[decl]
-    if size > maxUnboxedTupleBytes then return #[decl]
-  trace[Compiler.flattenResult] "{decl.name}: returning {leaves.size} values unboxed"
-  let worker := decl.name ++ `_ret
-  let ctx : FlattenResult.Context := { self := decl.name, arity := decl.params.size, worker, leaves, shape }
+    let some (_, size, _) ← unboxedTupleLayout (leaves.map (·.type)) | return false
+    if size > maxUnboxedTupleBytes then return false
+  return true
+
+/-- The worker for `ctx` with the body `code` of `decl`, and the wrapper `wrapperName` inlined at
+calls, which turns the worker's result back into `resultType`. -/
+def mkWorker (decl : Decl .pure) (code : Code .pure) (resultType : Expr) (ctx : FlattenResult.Context)
+    (wrapperName : Name) : CompilerM (Array (Decl .pure)) := do
+  trace[Compiler.flattenResult] "{wrapperName}: returning {ctx.liveLeaves.size} of {ctx.leaves.size} values unboxed"
   let body ← rewrite ctx code
   let type ← mkForallParams decl.params ctx.auxType
-  let workerDecl := { decl with name := worker, levelParams := [], type, value := .code body,
+  let workerDecl := { decl with name := ctx.worker, levelParams := [], type, value := .code body,
                                 inlineAttr? := none }
   workerDecl.saveMono
   let wrapper : InternalizeM .pure (Decl .pure) := do
     let params ← decl.params.mapM internalizeParam
-    let call ← mkAuxLetDecl (.const worker [] (params.map (·.toArg)))
+    let call ← mkAuxLetDecl (.const ctx.worker [] (params.map (·.toArg)))
     let (lets, arg) ← rebuild ctx call.fvarId resultType
     let ret ← match arg with
       | .fvar y => pure y
       | _ => return decl
     let body := Code.let call (prependLets lets (.return ret))
-    let decl := { decl with params, value := .code body, inlineAttr? := some .inline,
-                            recursive := false }
+    let decl := { decl with name := wrapperName, params, value := .code body,
+                            inlineAttr? := some .inline, recursive := false }
     decl.saveMono
     return decl
   return #[workerDecl, ← wrapper |>.run' {}]
+
+/--
+`decl` with its result returned unboxed, and, when the calls to it in `batch` read only some of the
+result, which `decl`'s callers then call instead: a worker returning only those, such as a loop's
+array without its finished counter, with no size limit when one value remains.
+-/
+def Decl.flattenResult (decl : Decl .pure) (batch : Array (Decl .pure)) :
+    CompilerM (Array (Decl .pure) × Option Name) := do
+  let .code code := decl.value | return (#[decl], none)
+  unless (← getConfig).flattenResult do return (#[decl], none)
+  -- A constant is computed once, often into a static object; its result is no call's to flatten.
+  if decl.params.isEmpty then return (#[decl], none)
+  if (getExportNameFor? (← getEnv) decl.name).isSome then return (#[decl], none)
+  let resultType ← code.inferType
+  if isScalarType resultType then return (#[decl], none)
+  let (some shape, leaves) ← (analyze resultType []).run #[] | return (#[decl], none)
+  unless shape matches .struct .. do return (#[decl], none)
+  let ctx : FlattenResult.Context := {
+    self := decl.name, arity := decl.params.size, worker := decl.name ++ `_ret, leaves, shape,
+    live := Array.replicate leaves.size true }
+  let mut out := #[]
+  let mut redirect := none
+  let live ← if (← getConfig).liveResult then liveLeaves decl resultType leaves batch else pure #[]
+  if live.any id && live.any (!·) then
+    let liveCtx := { ctx with worker := decl.name ++ `_live ++ `_ret, live }
+    if ← canReturn liveCtx.liveLeaves then
+      let copy ← decl.internalize
+      if let .code liveCode := copy.value then
+        out := out ++ (← mkWorker copy liveCode resultType liveCtx (decl.name ++ `_live))
+        redirect := some (decl.name ++ `_live)
+  if ← canReturn leaves then
+    out := out ++ (← mkWorker decl code resultType ctx decl.name)
+  else
+    out := out.push decl
+  return (out, redirect)
 
 def flattenResult : Pass where
   phase := .mono
   phaseOut := .mono
   name := `flattenResult
   run := fun decls => do
-    decls.foldlM (init := #[]) fun decls decl => return decls ++ (← decl.flattenResult)
+    let mut out := #[]
+    let mut redirects := #[]
+    for decl in decls do
+      let (newDecls, redirect?) ← decl.flattenResult decls
+      out := out ++ newDecls
+      if let some g := redirect? then redirects := redirects.push (decl.name, decl.params.size, g)
+    -- Calls in this batch read only what the `_live` workers return.
+    for (f, arity, g) in redirects do
+      out ← out.mapM fun d => do
+        if d.name == g then return d
+        let .code c := d.value | return d
+        return { d with value := .code (← redirectCalls f g arity c) }
+    return out
 
 builtin_initialize
   registerTraceClass `Compiler.flattenResult (inherited := true)
