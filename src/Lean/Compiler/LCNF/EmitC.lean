@@ -788,6 +788,23 @@ def renameBinder (x : FVarId) (name : Name) : EmitM Unit :=
     else if let some d := lctx.letDeclsImpure[x]? then lctx.addLetDecl { d with binderName := name }
     else lctx
 
+/-- The variables `code` binds: its lets and its join points' parameters. -/
+partial def boundVars (code : Code .impure) (acc : Array FVarId := #[]) : Array FVarId :=
+  match code with
+  | .let decl k => boundVars k (acc.push decl.fvarId)
+  | .jp decl k => boundVars k (boundVars decl.value (acc ++ decl.params.map (·.fvarId)))
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => boundVars alt.getCode acc
+  | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => boundVars k acc
+  | .return .. | .jmp .. | .unreach .. => acc
+
+/-- Renames `x`, and every variable in `code` sharing its C variable (named as it is), to `name`. -/
+def renameSharing (code : Code .impure) (x : FVarId) (name : Name) : EmitM Unit := do
+  let old ← getBinderName x
+  for y in boundVars code do
+    if (← getBinderName y) == old then renameBinder y name
+  renameBinder x name
+
 /-- `code` with each let's binder name the one its variable has now: planning renames variables
 that share a C variable (`planInPlaceWrites`), and a let's statement is emitted from its binder. -/
 partial def syncBinderNames (code : Code .impure) : EmitM (Code .impure) := do
@@ -1976,7 +1993,8 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             let (refCopies, into) ← planRefCopies code
             let mut coalesced := coalesced
             for (x, y) in into do
-              renameBinder x (← getBinderName y)
+              -- The element writes done on `x` in place (`planInPlaceWrites`) took its name.
+              renameSharing code x (← getBinderName y)
               coalesced := coalesced.insert x
             if retRef && !ps.any (·.type == decl.type) then
               for x in planReturnInPlace decl.type code do
