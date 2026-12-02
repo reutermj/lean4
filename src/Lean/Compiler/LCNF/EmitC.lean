@@ -913,6 +913,107 @@ where
     | .cases c => c.alts.foldlM (init := acc) fun acc alt => go alt.getCode acc
     | .return .. | .jmp .. | .unreach .. => return acc
 
+/-- The C name of the value a function returning through `_ret` builds there (`planReturnInPlace`). -/
+def retValueName : Name := `_retv
+
+/--
+The struct results that `code` builds by a constructor, field by field, and returns at once: built
+in `*_ret` itself
+rather than in a local copied there. Only when no parameter has the result's type, since a caller
+may pass such an argument's storage as `_ret` (`planRefCopies`), which building would overwrite
+while the argument is still read.
+-/
+partial def planReturnInPlace (resultType : Expr) (code : Code .impure) (acc : Array FVarId := #[]) :
+    Array FVarId :=
+  match code with
+  | .let decl k =>
+    -- Only a constructor builds its value from nothing; an element write, for one, names the
+    -- array it writes (`planInPlaceWrites`).
+    let acc := if decl.type == resultType && decl.value matches .ctor .. &&
+        buildsThenReturns decl.fvarId k then acc.push decl.fvarId
+      else acc
+    planReturnInPlace resultType k acc
+  | .jp decl k => planReturnInPlace resultType k (planReturnInPlace resultType decl.value acc)
+  | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ =>
+    planReturnInPlace resultType k acc
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => planReturnInPlace resultType alt.getCode acc
+  | .return .. | .jmp .. | .unreach .. => acc
+where
+  buildsThenReturns (x : FVarId) (k : Code .impure) : Bool :=
+    match k with
+    | .sset y _ _ _ _ k _ => y == x && buildsThenReturns x k
+    | .return y => y == x
+    | _ => false
+
+/-- The code after each let and the body after each join point's parameters: where their
+variables are live. -/
+partial def collectConts (code : Code .impure) (acc : FVarIdMap (Code .impure) := {}) :
+    FVarIdMap (Code .impure) :=
+  match code with
+  | .let decl k => collectConts k (acc.insert decl.fvarId k)
+  | .jp decl k =>
+    let acc := decl.params.foldl (init := acc) fun acc p => acc.insert p.fvarId decl.value
+    collectConts k (collectConts decl.value acc)
+  | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => collectConts k acc
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => collectConts alt.getCode acc
+  | .return .. | .jmp .. | .unreach .. => acc
+
+/-- The self tail calls in `code`, by their arguments. -/
+partial def collectTailCalls (fn : Name) (code : Code .impure) (acc : Array (Array (Arg .impure)) := #[]) :
+    Array (Array (Arg .impure)) :=
+  match code with
+  | .let decl k =>
+    let acc := match decl.value, k with
+      | .fap f args, .return y => if f == fn && y == decl.fvarId then acc.push args else acc
+      | _, _ => acc
+    collectTailCalls fn k acc
+  | .jp decl k => collectTailCalls fn k (collectTailCalls fn decl.value acc)
+  | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => collectTailCalls fn k acc
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => collectTailCalls fn alt.getCode acc
+  | .return .. | .jmp .. | .unreach .. => acc
+
+/--
+Struct values `x` that a self tail call passes as parameter `p`, renamed to `p`: `p` is not used
+from `x`'s definition on, so `x` can be built where `p` is, and the jump back to the loop's start
+copies nothing. Renaming goes by C variable, one candidate at a time, so a later candidate sees the
+earlier renames.
+-/
+def planTailParams (code : Code .impure) : EmitM FVarIdHashSet := do
+  let ps := (← read).currParams
+  let jps := collectJps code
+  let conts := collectConts code
+  let all := boundIn code
+  let mut renamed : FVarIdHashSet := {}
+  for args in collectTailCalls (← read).currFn code do
+    for p in ps, a in args do
+      unless p.type.isStruct do continue
+      let .fvar x := a | continue
+      if ps.any (·.fvarId == x) || !all.contains x || (← read).globalReads.contains x then continue
+      let xName ← getBinderName x
+      let pName ← getBinderName p.fvarId
+      if xName == pName then continue
+      unless conts.contains x do continue
+      -- Every variable of `x`'s C variable, and where it is live.
+      let mut sharing := #[]
+      for y in all.toList do
+        if (← getBinderName y) == xName then sharing := sharing.push y
+      let mut free := true
+      for y in sharing do
+        let some ky := conts.get? y | free := false; break
+        for z in (usedFrom jps ky).toList do
+          if (← getBinderName z) == pName then free := false
+        if let some (.let decl _) := (← findLetDecl? (pu := .impure) y).map (Code.let · (.return y)) then
+          for z in (Code.let decl (.return decl.fvarId)).collectUsed.toList do
+            if (← getBinderName z) == pName then free := false
+      unless free do continue
+      for y in sharing do
+        renameBinder y pName
+        renamed := renamed.insert y
+  return renamed
+
 def declareVars (code : Code .impure) : EmitM Bool :=
   go code false
 where
@@ -1473,6 +1574,8 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
     withEmitBlock do
       for p in refParams do
         emit "#define "; emit p.binderName; emit " (*"; emit p.binderName; emitLn "ref)"
+      if retRef then
+        emit "#define "; emit retValueName; emitLn " (*_ret)"
       if ps.size > closureMaxArgs && isBoxedName decl.name then
         ps.size.forM fun i _ => do
           let p := ps[i]
@@ -1490,6 +1593,12 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             for (x, y) in into do
               renameBinder x (← getBinderName y)
               coalesced := coalesced.insert x
+            if retRef && !ps.any (·.type == decl.type) then
+              for x in planReturnInPlace decl.type code do
+                renameBinder x retValueName
+                coalesced := coalesced.insert x
+            let tails ← withReader (fun ctx => { ctx with coalesced }) (planTailParams code)
+            coalesced := tails.fold (init := coalesced) (·.insert ·)
             let code ← syncBinderNames code
             withReader (fun ctx => { ctx with refCopies, coalesced }) do
               let readOnly ← readOnlyParams decl.name ps code
@@ -1497,6 +1606,8 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
               emitCode code
     for p in refParams do
       emit "#undef "; emit p.binderName; emitLn ""
+    if refABI && isByRef decl.type then
+      emit "#undef "; emit retValueName; emitLn ""
     for x in (← planGlobalReads code).toList do
       emit "#undef "; emit (← getBinderName x); emitLn ""
     if ps.isEmpty && decl.type.isStruct && isClosedTermName env decl.name then
