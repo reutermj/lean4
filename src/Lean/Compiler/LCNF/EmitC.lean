@@ -143,6 +143,12 @@ structure Context where
   are therefore not declared themselves.
   -/
   coalesced : FVarIdHashSet := {}
+  /--
+  Struct constructors that rebuild a struct in the C variable of one it replaces
+  (`planCtorInPlace`), and the field writes they skip as already there.
+  -/
+  ctorInPlace : FVarIdHashSet := {}
+  sameFields : Std.HashSet (FVarId × Nat) := {}
 
 structure State where
   buf : String := ""
@@ -1014,6 +1020,68 @@ def planTailParams (code : Code .impure) : EmitM FVarIdHashSet := do
         renamed := renamed.insert y
   return renamed
 
+/-- The field writes `sset x _ offset y` right after `x`'s constructor in `k`. -/
+partial def fieldWrites (x : FVarId) (k : Code .impure) (acc : Array (Nat × FVarId) := #[]) :
+    Array (Nat × FVarId) :=
+  match k with
+  | .sset y _ offset v _ k _ => if y == x then fieldWrites x k (acc.push (offset, v)) else acc
+  | _ => acc
+
+/--
+Struct values rebuilt from another of their type, `x := S.mk (s.f₁) .. v ..` as an update of one
+field compiles to, where `s` is not used afterwards: `x` is built in `s`'s C variable, keeping the
+fields read from it where they are and writing only the others, as C updates `s.f = v` in place.
+-/
+partial def planCtorInPlace (code : Code .impure) :
+    EmitM (FVarIdHashSet × Std.HashSet (FVarId × Nat)) := do
+  let jps := collectJps code
+  let all := boundIn code
+  go code jps all ({}, {})
+where
+  go (code : Code .impure) (jps : FVarIdMap (Code .impure)) (all : FVarIdHashSet)
+      (acc : FVarIdHashSet × Std.HashSet (FVarId × Nat)) :
+      EmitM (FVarIdHashSet × Std.HashSet (FVarId × Nat)) := do
+    match code with
+    | .let decl k =>
+      let mut acc := acc
+      -- Only over `byRefMinSize` bytes: a small struct built anew stays in a register, where
+      -- updating it in memory field by field would stall the wider load of it that follows.
+      if decl.value matches .ctor .. && isByRef decl.type &&
+          !unboxedArrayAttr.hasTag (← getEnv) (decl.type.struct?.map (·.1) |>.getD .anonymous) then
+        -- The fields read from a struct of the same type at the offset they are written to.
+        let writes := fieldWrites decl.fvarId k
+        let mut kept : Array (Nat × FVarId) := #[]
+        for (off, v) in writes do
+          let some vDecl ← findLetDecl? (pu := .impure) v | continue
+          if let LetValue.sproj 0 off' src _ := vDecl.value then
+            if off' == off && (← getType src) == decl.type then kept := kept.push (off, src)
+        let xName ← getBinderName decl.fvarId
+        let mut chosen : Option Name := none
+        for (_, src) in kept do
+          if chosen.isSome then break
+          let sName ← getBinderName src
+          if sName == xName then chosen := some sName; break
+          if (← read).globalReads.contains src || (← read).coalesced.contains decl.fvarId then continue
+          let mut dead := true
+          for z in (usedFrom jps k).toList do
+            if (← getBinderName z) == sName then dead := false
+          if dead then
+            for y in all.toList do
+              if (← getBinderName y) == xName then renameBinder y sName
+            chosen := some sName
+        if let some sName := chosen then
+          let (ctors, same) := acc
+          let mut same := same
+          for (off, src) in kept do
+            if (← getBinderName src) == sName then same := same.insert (decl.fvarId, off)
+          acc := (ctors.insert decl.fvarId, same)
+      go k jps all acc
+    | .jp decl k => go k jps all (← go decl.value jps all acc)
+    | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+    | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => go k jps all acc
+    | .cases c => c.alts.foldlM (init := acc) fun acc alt => go alt.getCode jps all acc
+    | .return .. | .jmp .. | .unreach .. => return acc
+
 def declareVars (code : Code .impure) : EmitM Bool :=
   go code false
 where
@@ -1071,6 +1139,9 @@ where
       emitCApp3 "lean_ctor_set" targetId i arg; emitLn ";"
 
   emitCtor (info : CtorInfo) (args : Array (Arg .impure)) : EmitM Unit := do
+    if decl.type.isStruct && (← read).ctorInPlace.contains decl.fvarId then
+      -- Rebuilt in the struct it replaces (`planCtorInPlace`): its padding and kept fields are there.
+      return
     if decl.type.isStruct then
       -- The `sset`s that follow fill the fields; zero the padding between them, as C code
       -- reading the bytes may compare or copy them.
@@ -1434,6 +1505,7 @@ where
     emitLn ";"
 
   emitSset (fvarId : FVarId) (i : Nat) (offset : Nat) (y : FVarId) (ty : Expr) : EmitM Unit := do
+    if (← read).sameFields.contains (fvarId, offset) then return
     let nm ← EmitToString.toEmitString y
     let size := match ty.struct? with
       | some (_, ssize) => toString ssize
@@ -1600,7 +1672,11 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             let tails ← withReader (fun ctx => { ctx with coalesced }) (planTailParams code)
             coalesced := tails.fold (init := coalesced) (·.insert ·)
             let code ← syncBinderNames code
-            withReader (fun ctx => { ctx with refCopies, coalesced }) do
+            let (ctorInPlace, sameFields) ←
+              withReader (fun ctx => { ctx with coalesced }) (planCtorInPlace code)
+            coalesced := ctorInPlace.fold (init := coalesced) (·.insert ·)
+            let code ← syncBinderNames code
+            withReader (fun ctx => { ctx with refCopies, coalesced, ctorInPlace, sameFields }) do
               let readOnly ← readOnlyParams decl.name ps code
               modify fun s => { s with readOnlyParams := s.readOnlyParams.insert decl.name readOnly }
               emitCode code
