@@ -3371,12 +3371,11 @@ static inline size_t lean_float_to_isize(double a) {
 /* Inline, so that converting a `Float` to its bits and back costs no call. `NaN`s are canonical:
    the logical model has a single `NaN`, 0x7ff8000000000000. */
 static inline double lean_float_of_bits(uint64_t u) {
+    /* NaN tested on the bits, before they become a float: an integer select, where testing the
+       float is a compare and a blend in the vector unit, on the way to whatever uses the value. */
+    u = (u & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL ? 0x7ff8000000000000ULL : u;
     double d;
     memcpy(&d, &u, sizeof(d));
-    if (d != d) {
-        uint64_t q = 0x7ff8000000000000ULL;
-        memcpy(&d, &q, sizeof(d));
-    }
     return d;
 }
 static inline uint64_t lean_float_to_bits(double d) {
@@ -3501,12 +3500,10 @@ static inline uint32_t lean_float32_to_int32(float a) { return lean_float_to_int
 static inline uint64_t lean_float32_to_int64(float a) { return lean_float_to_int64((double)a); }
 static inline size_t lean_float32_to_isize(float a) { return lean_float_to_isize((double)a); }
 static inline float lean_float32_of_bits(uint32_t u) {
+    /* As `lean_float_of_bits`. */
+    u = (u & 0x7fffffffU) > 0x7f800000U ? 0x7fc00000U : u;
     float f;
     memcpy(&f, &u, sizeof(f));
-    if (f != f) {
-        uint32_t q = 0x7fc00000U;
-        memcpy(&f, &q, sizeof(f));
-    }
     return f;
 }
 static inline uint32_t lean_float32_to_bits(float f) {
