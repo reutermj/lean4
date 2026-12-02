@@ -105,6 +105,12 @@ partial def analyze (type : Expr) (path : List (Name × Nat)) :
     let idx := (← get).size
     modify (·.push { path, type })
     return some (.leaf idx)
+  -- An object, which the unboxed tuple holds a reference to (`ImpureType.struct`'s `objs`).
+  if ImpureType.Lean.Expr.isPossibleRef (← toImpureType type) && !(type.getAppFn.isConstOf ``Prod || type.getAppFn.isConstOf ``MProd ||
+      type.getAppFn.isConstOf ``PProd || type.getAppFn.isConstOf ``Option) then
+    let idx := (← get).size
+    modify (·.push { path, type })
+    return some (.leaf idx)
   let .const typeName _ := type.getAppFn | return none
   if typeName == ``Option then
     let #[valType] := type.getAppArgs | return none
@@ -426,6 +432,11 @@ def canReturn (leaves : Array Leaf) : CompilerM Bool := do
   if leaves.size > 1 then
     let some (_, size, _) ← unboxedTupleLayout (leaves.map (·.type)) | return false
     if size > maxUnboxedTupleBytes then return false
+  -- Results of objects alone stay as they were: a tuple of objects is returned unboxed only
+  -- alongside a scalar, as `(found, list)` is, where boxing it was all the allocation.
+  let impure ← leaves.mapM (toImpureType ·.type)
+  if impure.all ImpureType.Lean.Expr.isPossibleRef then return false
+  if leaves.size == 1 && impure.any ImpureType.Lean.Expr.isPossibleRef then return false
   return true
 
 /-- The worker for `ctx` with the body `code` of `decl`, and the wrapper `wrapperName` inlined at

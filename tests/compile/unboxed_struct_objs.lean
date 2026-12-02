@@ -34,6 +34,15 @@ boxes or reads them; a miscount shows as a wrong value, a crash, or a leak under
   | 0 => acc
   | n + 1 => loop n { acc with tags := acc.tags.push s!"t{n}", id := acc.id + 1 }
 
+/-- A result of a scalar and objects, returned as an unboxed tuple holding the objects. -/
+@[noinline] def find (xs : List String) (s : String) : Bool × List String :=
+  match xs with
+  | [] => (false, [])
+  | x :: rest =>
+    if x == s then (true, rest) else
+    let (found, rest') := find rest s
+    (found, x :: rest')
+
 def main : IO Unit := do
   let a := mkNamed 1 "a"
   let b := mkNamed 2 "b"
@@ -48,3 +57,5 @@ def main : IO Unit := do
   | none => IO.println "none"
   IO.println (describe (loop 3 a))
   IO.println (describe a)
+  IO.println (find ["a", "b", "c"] "b")
+  IO.println (find ["a", "b", "c"] "z")
