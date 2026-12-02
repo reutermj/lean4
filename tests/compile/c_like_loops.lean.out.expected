@@ -2,3 +2,4 @@ collatz: 59431 249750.000000 false 231
 count: 4
 digits: 45
 states: -7 -33
+early: 5 0 2 129.746338 -1.000000

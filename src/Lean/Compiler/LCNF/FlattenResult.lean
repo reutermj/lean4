@@ -60,7 +60,36 @@ inductive Shape where
   | unit (ctor : Name)
   /-- A structure: its constructor, number of parameters, and its fields' shapes (`none`: erased). -/
   | struct (ctor : Name) (numParams : Nat) (fields : Array (Option Shape))
+  /--
+  An `Option` of a scalar: the leaf at `tag` says whether it is `some`, the one at `val` holds its
+  value, and a zero when it is `none`. A loop with an early `return` exits with one.
+  -/
+  | option (tag val : Nat) (valType : Expr)
   deriving Inhabited
+
+/-- Lets binding a zero of the scalar type `type`, the value of an `Option`'s leaf when it is
+`none`, and its variable; `none` for other types. Signed integers are their unsigned words. -/
+def zeroOf? (type : Expr) : Option (CompilerM (Array (LetDecl .pure) × FVarId)) :=
+  let lit (v : LitValue) : Option (CompilerM (Array (LetDecl .pure) × FVarId)) := some do
+    let d ← mkLetDecl `_z type (.lit v)
+    return (#[d], d.fvarId)
+  let ofBits (f : Name) (bits : LitValue) (bitsType : Name) :
+      Option (CompilerM (Array (LetDecl .pure) × FVarId)) := some do
+    let z ← mkLetDecl `_z (mkConst bitsType) (.lit bits)
+    let d ← mkLetDecl `_z type (.const f [] #[.fvar z.fvarId])
+    return (#[z, d], d.fvarId)
+  match type with
+  | .const ``UInt8 _ | .const ``Int8 _ => lit (.uint8 0)
+  | .const ``UInt16 _ | .const ``Int16 _ => lit (.uint16 0)
+  | .const ``UInt32 _ | .const ``Int32 _ => lit (.uint32 0)
+  | .const ``UInt64 _ | .const ``Int64 _ => lit (.uint64 0)
+  | .const ``USize _ | .const ``ISize _ => lit (.usize 0)
+  | .const ``Bool _ => some do
+    let d ← mkLetDecl `_z type (.const ``Bool.false [] #[])
+    return (#[d], d.fvarId)
+  | .const ``Float _ => ofBits ``Float.ofBits (.uint64 0) ``UInt64
+  | .const ``Float32 _ => ofBits ``Float32.ofBits (.uint32 0) ``UInt32
+  | _ => none
 
 def isScalarType (type : Expr) : Bool :=
   match type with
@@ -70,11 +99,20 @@ def isScalarType (type : Expr) : Bool :=
 /-- The leaves of `type` and how to rebuild it, if every part of it is a scalar. -/
 partial def analyze (type : Expr) (path : List (Name × Nat)) :
     StateT (Array Leaf) CompilerM (Option Shape) := do
-  if isScalarType type || (← toImpureType type).isStruct then
+  -- Any type represented as a scalar or an unboxed value: `USize`, the signed integers and enums
+  -- as well as the scalars by name.
+  if isScalarType type || (← toImpureType type).isScalar then
     let idx := (← get).size
     modify (·.push { path, type })
     return some (.leaf idx)
   let .const typeName _ := type.getAppFn | return none
+  if typeName == ``Option then
+    let #[valType] := type.getAppArgs | return none
+    unless (zeroOf? valType).isSome do return none
+    let tag := (← get).size
+    modify (·.push { path := (`Option.tag, 0) :: path, type := mkConst ``Bool })
+    modify (·.push { path := (``Option, 0) :: path, type := valType })
+    return some (.option tag (tag + 1) valType)
   if let some (.inductInfo { ctors := [ctor], isRec := false, numIndices := 0, .. }) := (← getEnv).find? typeName then
     if let some (.ctorInfo { numFields := 0, .. }) := (← getEnv).find? ctor then
       return some (.unit ctor)
@@ -115,31 +153,54 @@ def Context.auxType (ctx : Context) : Expr :=
   if leaves.size == 1 then leaves[0]!.type
   else mkAppN (.const (tupleName leaves.size) []) (leaves.map (·.type))
 
-/-- Lets building a value of shape `shape` from the leaves in `leafVars`; the value's variable. -/
-partial def build (shape : Shape) (type : Expr) (leafVars : Array (Arg .pure)) :
-    StateT (Array (LetDecl .pure)) CompilerM (Arg .pure) := do
+def prependLets (decls : Array (LetDecl .pure)) (k : Code .pure) : Code .pure :=
+  decls.foldr (init := k) fun d c => .let d c
+
+/-- The field types of `type`, a structure of `n` fields; `lcAny` where they are not known. -/
+def fieldTypes (type : Expr) (n : Nat) : CompilerM (Array Expr) := do
+  match ← FlattenParams.structFields? type with
+  | some (_, _, ts) => return ts
+  | none => return Array.replicate n (mkConst ``lcAny)
+
+/--
+Code building a value of shape `shape` and type `type` from the leaves in `leafVars`, continuing
+with `k` of it. An `Option` is built in a join point's two jumps, which a `cases` on it in `k`
+reduces.
+-/
+partial def build (shape : Shape) (type : Expr) (leafVars : Array (Arg .pure))
+    (k : Arg .pure → CompilerM (Code .pure)) : CompilerM (Code .pure) := do
   match shape with
-  | .leaf idx => return leafVars[idx]!
+  | .leaf idx => k leafVars[idx]!
   | .unit ctor =>
     let d ← mkLetDecl `_r type (.const ctor [] #[])
-    modify (·.push d)
-    return .fvar d.fvarId
+    return .let d (← k (.fvar d.fvarId))
   | .struct ctor numParams fields =>
-    let fieldTypes ← match ← FlattenParams.structFields? type with
-      | some (_, _, ts) => pure ts
-      | none => pure (Array.replicate fields.size (mkConst ``lcAny))
-    let mut args := Array.replicate numParams Arg.erased
-    for h : i in *...fields.size do
-      match fields[i] with
-      | none => args := args.push .erased
-      | some s => args := args.push (← build s (fieldTypes[i]?.getD (mkConst ``lcAny)) leafVars)
-    let d ← mkLetDecl `_r type (.const ctor [] args)
-    modify (·.push d)
-    return .fvar d.fvarId
+    let tys ← fieldTypes type fields.size
+    let rec go (i : Nat) (args : Array (Arg .pure)) : CompilerM (Code .pure) := do
+      if h : i < fields.size then
+        match fields[i] with
+        | none => go (i + 1) (args.push .erased)
+        | some s => build s (tys[i]?.getD (mkConst ``lcAny)) leafVars fun a => go (i + 1) (args.push a)
+      else
+        let d ← mkLetDecl `_r type (.const ctor [] args)
+        return .let d (← k (.fvar d.fvarId))
+    go 0 (Array.replicate numParams .erased)
+  | .option tag val _ =>
+    -- An `Option` no caller reads the tag of is not read at all.
+    let .fvar t := leafVars[tag]! | k .erased
+    let o ← mkAuxParam type
+    let body ← k (.fvar o.fvarId)
+    let jp ← mkAuxJpDecl #[o] body
+    let n ← mkLetDecl `_o type (.const ``Option.none [] #[.erased])
+    let sm ← mkLetDecl `_o type (.const ``Option.some [] #[.erased, leafVars[val]!])
+    let alts := #[.alt ``Bool.false #[] (.let n (.jmp jp.fvarId #[.fvar n.fvarId])),
+      .alt ``Bool.true #[] (.let sm (.jmp jp.fvarId #[.fvar sm.fvarId]))]
+    return .jp jp (.cases ⟨``Bool, ← body.inferType, t, alts⟩)
 
-/-- Lets turning `r`, the worker's result, back into the result `x : type`; the leaves it does not
-return are erased, which their callers never read. -/
-def rebuild (ctx : Context) (r : FVarId) (type : Expr) : CompilerM (Array (LetDecl .pure) × Arg .pure) := do
+/-- Code turning `r`, the worker's result, back into the result `x : type` and continuing with `k`
+of it; the leaves it does not return are erased, which their callers never read. -/
+def rebuild (ctx : Context) (r : FVarId) (type : Expr) (k : Arg .pure → CompilerM (Code .pure)) :
+    CompilerM (Code .pure) := do
   let mut lets := #[]
   let mut vars := #[]
   let numLive := ctx.liveLeaves.size
@@ -155,37 +216,49 @@ def rebuild (ctx : Context) (r : FVarId) (type : Expr) : CompilerM (Array (LetDe
         lets := lets.push v
         vars := vars.push (.fvar v.fvarId)
       j := j + 1
-  let (arg, built) ← (build ctx.shape type vars).run #[]
-  return (lets ++ built, arg)
+  return prependLets lets (← build ctx.shape type vars k)
 
-/-- Lets packing the result `x` into the worker's result, and the packed variable. -/
-def pack (ctx : Context) (x : FVarId) : CompilerM (Array (LetDecl .pure) × FVarId) := do
-  -- Each leaf's projections from the outside in, sharing common prefixes.
-  let mut cache : Std.HashMap (List (Name × Nat)) FVarId := {}
-  let mut decls := #[]
-  let mut vars := #[]
-  for leaf in ctx.liveLeaves do
-    let mut cur := x
-    let mut pre := []
-    for (typeName, i) in leaf.path.reverse do
-      pre := (typeName, i) :: pre
-      if let some y := cache[pre]? then
-        cur := y
-      else
-        let ty := if pre.length == leaf.path.length then leaf.type else mkConst ``lcAny
-        let d ← mkLetDecl `_r ty (.proj typeName i cur)
-        decls := decls.push d
-        cache := cache.insert pre d.fvarId
-        cur := d.fvarId
-    vars := vars.push cur
-  if ctx.single then return (decls, vars[0]!)
-  let k := vars.size
-  let packed ← mkLetDecl `_r ctx.auxType
-    (.const (tupleName k ++ `mk) [] (Array.replicate k .erased ++ vars.map (.fvar ·)))
-  return (decls.push packed, packed.fvarId)
+/-- Code taking apart `x` of shape `shape` and type `type` into its leaves, continuing with `k` of
+them: projections of structures, and a `cases` on an `Option`, whose `none` has zero values. -/
+partial def takeApart (shape : Shape) (x : FVarId) (type resultType : Expr)
+    (vars : Array (Option FVarId)) (k : Array (Option FVarId) → CompilerM (Code .pure)) :
+    CompilerM (Code .pure) := do
+  match shape with
+  | .leaf idx => k (vars.set! idx (some x))
+  | .unit _ => k vars
+  | .struct ctor _ fields =>
+    let some (.ctorInfo ctorVal) := (← getEnv).find? ctor | k vars
+    let tys ← fieldTypes type fields.size
+    let rec go (i : Nat) (vars : Array (Option FVarId)) : CompilerM (Code .pure) := do
+      if h : i < fields.size then
+        match fields[i] with
+        | none => go (i + 1) vars
+        | some s =>
+          let ty := tys[i]?.getD (mkConst ``lcAny)
+          let d ← mkLetDecl `_r ty (.proj ctorVal.induct i x)
+          return .let d (← takeApart s d.fvarId ty resultType vars (go (i + 1)))
+      else k vars
+    go 0 vars
+  | .option tag val valType =>
+    let some zero := zeroOf? valType | k vars
+    let (zs, z) ← zero
+    let f ← mkLetDecl `_t (mkConst ``Bool) (.const ``Bool.false [] #[])
+    let noneCode := prependLets (zs.push f) (← k ((vars.set! tag (some f.fvarId)).set! val (some z)))
+    let v ← mkAuxParam valType
+    let t ← mkLetDecl `_t (mkConst ``Bool) (.const ``Bool.true [] #[])
+    let someCode := Code.let t (← k ((vars.set! tag (some t.fvarId)).set! val (some v.fvarId)))
+    return .cases ⟨``Option, resultType, x, #[.alt ``Option.none #[] noneCode, .alt ``Option.some #[v] someCode]⟩
 
-def prependLets (decls : Array (LetDecl .pure)) (k : Code .pure) : Code .pure :=
-  decls.foldr (init := k) fun d c => .let d c
+/-- Code returning the result `x` packed into the worker's result. -/
+def pack (ctx : Context) (x : FVarId) (type : Expr) : CompilerM (Code .pure) := do
+  takeApart ctx.shape x type ctx.auxType (Array.replicate ctx.leaves.size none) fun vars => do
+    let live := (vars.zip ctx.live).filterMap fun (v, l) => if l then v else none
+    if ctx.single then return .return live[0]!
+    let k := live.size
+    let packed ← mkLetDecl `_r ctx.auxType
+      (.const (tupleName k ++ `mk) [] (Array.replicate k .erased ++ live.map (.fvar ·)))
+    return .let packed (.return packed.fvarId)
+
 
 /-- The worker's body: returns pack the result; calls to itself call the worker. -/
 partial def rewrite (ctx : Context) (code : Code .pure) : CompilerM (Code .pure) := do
@@ -200,9 +273,10 @@ partial def rewrite (ctx : Context) (code : Code .pure) : CompilerM (Code .pure)
             -- A tail call stays one.
             eraseLetDecl decl
             return .let call (.return call.fvarId)
-        let (lets, arg) ← rebuild ctx call.fvarId decl.type
-        let decl ← decl.updateValue (match arg with | .fvar y => .fvar y #[] | _ => .erased)
-        return .let call (prependLets lets (.let decl (← rewrite ctx k)))
+        let rest ← rebuild ctx call.fvarId decl.type fun arg => do
+          let decl ← decl.updateValue (match arg with | .fvar y => .fvar y #[] | _ => .erased)
+          return .let decl (← rewrite ctx k)
+        return .let call rest
     return code.updateLet! decl (← rewrite ctx k)
   | .fun decl k => return code.updateFun! decl (← rewrite ctx k)
   | .jp decl k =>
@@ -212,9 +286,7 @@ partial def rewrite (ctx : Context) (code : Code .pure) : CompilerM (Code .pure)
   | .cases c =>
     let alts ← c.alts.mapMonoM (·.mapCodeM (rewrite ctx))
     return code.updateCases! ctx.auxType c.discr alts
-  | .return y =>
-    let (lets, packed) ← pack ctx y
-    return prependLets lets (.return packed)
+  | .return y => pack ctx y (← getType y)
   | .unreach _ => return .unreach ctx.auxType
   | .jmp .. => return code
 
@@ -280,6 +352,8 @@ partial def markUses (self : Name) (arity : Nat) (leaves : Array Leaf) (inSelf :
           if let .alt _ params _ := alt then
             for h : j in *...params.size do
               track params[j].fvarId ((c.typeName, j) :: p)
+        -- Which alternative runs is the `Option`'s tag.
+        if c.typeName == ``Option then markPath leaves ((`Option.tag, 0) :: p)
     for alt in c.alts do
       markUses self arity leaves inSelf alt.getCode
   | .return y =>
@@ -367,11 +441,10 @@ def mkWorker (decl : Decl .pure) (code : Code .pure) (resultType : Expr) (ctx : 
   let wrapper : InternalizeM .pure (Decl .pure) := do
     let params ← decl.params.mapM internalizeParam
     let call ← mkAuxLetDecl (.const ctx.worker [] (params.map (·.toArg)))
-    let (lets, arg) ← rebuild ctx call.fvarId resultType
-    let ret ← match arg with
-      | .fvar y => pure y
-      | _ => return decl
-    let body := Code.let call (prependLets lets (.return ret))
+    let rest ← rebuild ctx call.fvarId resultType fun
+      | .fvar y => return .return y
+      | _ => throwError "FlattenResult: the result of {decl.name} is erased"
+    let body := Code.let call rest
     let decl := { decl with name := wrapperName, params, value := .code body,
                             inlineAttr? := some .inline, recursive := false }
     decl.saveMono
@@ -389,6 +462,10 @@ def Decl.flattenResult (decl : Decl .pure) (batch : Array (Decl .pure)) :
   unless (← getConfig).flattenResult do return (#[decl], none)
   -- A constant is computed once, often into a static object; its result is no call's to flatten.
   if decl.params.isEmpty then return (#[decl], none)
+  -- An inline declaration, such as a wrapper FlattenParams leaves, is inlined into its callers,
+  -- which then call what it calls: a worker of its own would be called instead, with its
+  -- arguments still built.
+  if decl.inlineable then return (#[decl], none)
   if (getExportNameFor? (← getEnv) decl.name).isSome then return (#[decl], none)
   let resultType ← code.inferType
   if isScalarType resultType then return (#[decl], none)
@@ -429,7 +506,10 @@ def flattenResult : Pass where
       out ← out.mapM fun d => do
         if d.name == g then return d
         let .code c := d.value | return d
-        return { d with value := .code (← redirectCalls f g arity c) }
+        let d := { d with value := .code (← redirectCalls f g arity c) }
+        -- Inlining reads the saved code of a declaration, such as a wrapper FlattenParams left.
+        if d.inlineable then d.saveMono
+        return d
     return out
 
 builtin_initialize

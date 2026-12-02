@@ -3133,6 +3133,9 @@ static inline uint64_t lean_isize_to_int64(size_t a) { return (uint64_t)(int64_t
 LEAN_EXPORT lean_obj_res lean_float_to_string(double a);
 LEAN_EXPORT double lean_float_scaleb(double a, b_lean_obj_arg b);
 LEAN_EXPORT uint8_t lean_float_isnan(double a);
+/* `lean_float_isnan` without a call, for the conversions below: a call per conversion costs more
+   than the conversion and keeps loops of them from being vectorized. Only NaN differs from itself. */
+static inline bool lean_float_isnan_inline(double a) { return a != a; }
 LEAN_EXPORT uint8_t lean_float_isfinite(double a);
 LEAN_EXPORT uint8_t lean_float_isinf(double a);
 LEAN_EXPORT lean_obj_res lean_float_frexp(double a);
@@ -3142,6 +3145,7 @@ LEAN_EXPORT lean_obj_res lean_float_frexp(double a);
 LEAN_EXPORT lean_obj_res lean_float32_to_string(float a);
 LEAN_EXPORT float lean_float32_scaleb(float a, b_lean_obj_arg b);
 LEAN_EXPORT uint8_t lean_float32_isnan(float a);
+static inline bool lean_float32_isnan_inline(float a) { return a != a; }
 LEAN_EXPORT uint8_t lean_float32_isfinite(float a);
 LEAN_EXPORT uint8_t lean_float32_isinf(float a);
 LEAN_EXPORT lean_obj_res lean_float32_frexp(float a);
@@ -3334,37 +3338,37 @@ static inline size_t lean_float_to_usize(double a) {
 }
 static inline uint8_t lean_float_to_int8(double a) {
     int8_t result;
-    if (lean_float_isnan(a)) result = 0;
+    if (lean_float_isnan_inline(a)) result = 0;
     else result = -129. < a ? (a < 128. ? (int8_t)a : INT8_MAX) : INT8_MIN;
     return (uint8_t)result;
 }
 static inline uint16_t lean_float_to_int16(double a) {
     int16_t result;
-    if (lean_float_isnan(a)) result = 0;
+    if (lean_float_isnan_inline(a)) result = 0;
     else result = -32769. < a ? (a < 32768. ? (int16_t)a : INT16_MAX) : INT16_MIN;
     return (uint16_t)result;
 }
 static inline uint32_t lean_float_to_int32(double a) {
     int32_t result;
-    if (lean_float_isnan(a)) result = 0;
+    if (lean_float_isnan_inline(a)) result = 0;
     else result = -2147483649. < a ? (a < 2147483648. ? (int32_t)a : INT32_MAX) : INT32_MIN;
     return (uint32_t)result;
 }
 static inline uint64_t lean_float_to_int64(double a) {
     int64_t result;
-    if (lean_float_isnan(a)) result = 0;
+    if (lean_float_isnan_inline(a)) result = 0;
     else result = -9223372036854775809. < a ? (a < 9223372036854775808. ? (int64_t)a : INT64_MAX) : INT64_MIN;
     return (uint64_t)result;
 }
 static inline size_t lean_float_to_isize(double a) {
     if (sizeof(size_t) == sizeof(uint64_t)) {
         ptrdiff_t result;
-        if (lean_float_isnan(a)) result = 0;
+        if (lean_float_isnan_inline(a)) result = 0;
         else result = -9223372036854775809. < a ? (a < 9223372036854775808. ? (ptrdiff_t)a : INT64_MAX) : INT64_MIN;
         return (size_t)result;
     } else {
         ptrdiff_t result;
-        if (lean_float_isnan(a)) result = 0;
+        if (lean_float_isnan_inline(a)) result = 0;
         else result = -2147483649. < a ? (a < 2147483648. ? (ptrdiff_t)a : INT32_MAX) : INT32_MIN;
         return (size_t)result;
     }
@@ -3510,37 +3514,37 @@ static inline size_t lean_float32_to_usize(float a) {
 }
 static inline uint8_t lean_float32_to_int8(float a) {
     int8_t result;
-    if (lean_float32_isnan(a)) result = 0;
+    if (lean_float32_isnan_inline(a)) result = 0;
     else result = -129. < a ? (a < 128. ? (int8_t)a : INT8_MAX) : INT8_MIN;
     return (uint8_t)result;
 }
 static inline uint16_t lean_float32_to_int16(float a) {
     int16_t result;
-    if (lean_float32_isnan(a)) result = 0;
+    if (lean_float32_isnan_inline(a)) result = 0;
     else result = -32769. < a ? (a < 32768. ? (int16_t)a : INT16_MAX) : INT16_MIN;
     return (uint16_t)result;
 }
 static inline uint32_t lean_float32_to_int32(float a) {
     int32_t result;
-    if (lean_float32_isnan(a)) result = 0;
+    if (lean_float32_isnan_inline(a)) result = 0;
     else result = -2147483649. < a ? (a < 2147483648. ? (int32_t)a : INT32_MAX) : INT32_MIN;
     return (uint32_t)result;
 }
 static inline uint64_t lean_float32_to_int64(float a) {
     int64_t result;
-    if (lean_float32_isnan(a)) result = 0;
+    if (lean_float32_isnan_inline(a)) result = 0;
     else result = -9223372036854775809. < a ? (a < 9223372036854775808. ? (int64_t)a : INT64_MAX) : INT64_MIN;
     return (uint64_t)result;
 }
 static inline size_t lean_float32_to_isize(float a) {
     if (sizeof(size_t) == sizeof(uint64_t)) {
         ptrdiff_t result;
-        if (lean_float32_isnan(a)) result = 0;
+        if (lean_float32_isnan_inline(a)) result = 0;
         else result = -9223372036854775809. < a ? (a < 9223372036854775808. ? (ptrdiff_t)a : INT64_MAX) : INT64_MIN;
         return (size_t)result;
     } else {
         ptrdiff_t result;
-        if (lean_float32_isnan(a)) result = 0;
+        if (lean_float32_isnan_inline(a)) result = 0;
         else result = -2147483649. < a ? (a < 2147483648. ? (ptrdiff_t)a : INT32_MAX) : INT32_MIN;
         return (size_t)result;
     }

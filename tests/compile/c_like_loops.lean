@@ -61,6 +61,19 @@ in the result. -/
     t := t - 3
   return (s, t)
 
+/-- An early `return` from a loop: the loop exits with an `Option` of the result, returned unboxed. -/
+@[noinline] def firstDivisor (v : UInt32) : UInt32 := Id.run do
+  for d in [2:64] do
+    if v % d.toUInt32 == 0 then return d.toUInt32
+  return 0
+
+@[noinline] def firstFloat (n : UInt64) : Float := Id.run do
+  let mut x : Float := 1
+  for _ in [0:n.toNat] do
+    x := x * 1.5
+    if x > 100 then return x
+  return -1
+
 def main : IO Unit := do
   let (steps, sum, odd, last) := collatz 1000
   IO.println s!"collatz: {steps} {sum} {odd} {last}"
@@ -68,3 +81,4 @@ def main : IO Unit := do
   IO.println s!"digits: {digits 987654321}"
   let (s, t) := states 10
   IO.println s!"states: {s} {t}"
+  IO.println s!"early: {firstDivisor 35} {firstDivisor 97} {firstDivisor 64} {firstFloat 20} {firstFloat 3}"
