@@ -102,7 +102,17 @@ def inlineCandidate? (e : LetValue .pure) : SimpM (Option InlineCandidateInfo) :
       let some paramIdx := decl.isCasesOnParam? | return none
       unless paramIdx < args.size do return none
       let arg := args[paramIdx]!
-      unless (← arg.isConstructorApp) do return none
+      -- A `Nat` literal reduces a `cases` on `Nat` as a constructor does (`findCtor?`), so a
+      -- definition by recursion on a `Nat` unrolls for a literal argument, when that takes fewer
+      -- steps than the limit on recursive inlining.
+      let natLit? : Option (LetValue .pure) ← match arg with
+        | .fvar x => findLetValue? (pu := .pure) x
+        | _ => pure none
+      let maxSteps := (← getConfig).maxRecInlineIfReduce
+      let isNatLit := match natLit? with
+        | some (.lit (.nat n)) => n < maxSteps
+        | _ => false
+      unless (← arg.isConstructorApp) || isNatLit do return none
     let params := decl.instantiateParamsLevelParams us
     let value := code.instantiateValueLevelParams decl.levelParams us
     let type := decl.instantiateTypeLevelParams us
