@@ -162,6 +162,11 @@ structure Context where
   -/
   elemFieldWrites : Std.HashMap FVarId (Array (Nat × FVarId × Expr)) := {}
   unbuiltCtors : FVarIdHashSet := {}
+  /--
+  Array fields projected from a struct, written in place and put back where they were
+  (`planCtorInPlace`): the projection names the field in the struct, by struct and offset.
+  -/
+  fieldAliases : Std.HashMap FVarId (FVarId × Nat) := {}
   retFields : Std.HashMap (FVarId × Nat) FVarId := {}
   /-- The current function's join points, and the code after the let being emitted. -/
   fnJps : FVarIdMap (Code .impure) := {}
@@ -180,6 +185,10 @@ structure State where
   readOnlyParams : Std.HashMap Name (Array Bool) := {}
   /-- Loops inlined into their callers (`emitFns`). -/
   inlineLoops : NameSet := {}
+  /-- Field aliases found by `planCtorInPlace`, and the names of those emitted in the current
+  function, undefined at its end. -/
+  pendingAliases : Array (FVarId × FVarId × Nat) := #[]
+  aliasNames : Array Name := #[]
   /--
   Closed terms of `[unboxed_array]` type computed while compiling (`planConstTables`): `static const`
   data, read as C reads a constant table, which the C compiler can fold.
@@ -1082,12 +1091,37 @@ field compiles to, where `s` is not used afterwards: `x` is built in `s`'s C var
 fields read from it where they are and writing only the others, as C updates `s.f = v` in place.
 -/
 partial def planCtorInPlace (code : Code .impure) :
-    EmitM (FVarIdHashSet × Std.HashSet (FVarId × Nat)) := do
+    EmitM (FVarIdHashSet × Std.HashSet (FVarId × Nat) × Std.HashMap FVarId (FVarId × Nat)) := do
   let jps := collectJps code
   let all := boundIn code
-  go code jps all ({}, {})
+  let conts := collectConts code
+  let (ctors, same) ← go code jps all conts ({}, {})
+  let aliases := (← get).pendingAliases.foldl (init := {}) fun m (p, src, off) =>
+    m.insert p (src, off)
+  modify fun st => { st with pendingAliases := #[] }
+  return (ctors, same, aliases)
 where
+  /-- The array a chain of in-place element writes ending in `v` started from. -/
+  writeRoot (v : FVarId) (fuel : Nat := 1000) : EmitM FVarId := do
+    match fuel, findWrite v code with
+    | fuel + 1, some prev =>
+      if (← read).inPlace.contains v then writeRoot prev fuel else return v
+    | _, _ => return v
+  /-- Whether the code from `k` to the let of `x` runs straight through, reading no field of
+  `src` at `off` (only other fields, by projections). -/
+  untouched (src : FVarId) (off : Nat) (x : FVarId) (k : Code .impure) : Bool :=
+    match k with
+    | .let decl k =>
+      if decl.fvarId == x then true
+      else if (Code.let decl (.return decl.fvarId)).collectUsed.contains src then
+        match decl.value with
+        | .sproj _ o y => y == src && o != off && untouched src off x k
+        | _ => false
+      else untouched src off x k
+    | .sset _ _ _ v _ k => v != src && untouched src off x k
+    | _ => false
   go (code : Code .impure) (jps : FVarIdMap (Code .impure)) (all : FVarIdHashSet)
+      (conts : FVarIdMap (Code .impure))
       (acc : FVarIdHashSet × Std.HashSet (FVarId × Nat)) :
       EmitM (FVarIdHashSet × Std.HashSet (FVarId × Nat)) := do
     match code with
@@ -1100,13 +1134,24 @@ where
         -- The fields read from a struct of the same type at the offset they are written to.
         let writes := fieldWrites decl.fvarId k
         let mut kept : Array (Nat × FVarId) := #[]
+        -- Array fields projected from the struct at the same offset and written in place.
+        let mut aliased : Array (Nat × FVarId × FVarId) := #[]
         for (off, v) in writes do
           let some vDecl ← findLetDecl? (pu := .impure) v | continue
           if let LetValue.sproj 0 off' src _ := vDecl.value then
-            if off' == off && (← getType src) == decl.type then kept := kept.push (off, src)
+            if off' == off && (← getType src) == decl.type then
+              kept := kept.push (off, src)
+              continue
+          let root ← writeRoot v
+          if root == v then continue
+          let some rDecl ← findLetDecl? (pu := .impure) root | continue
+          if let LetValue.sproj 0 off' src _ := rDecl.value then
+            if off' == off && (← getType src) == decl.type then
+              if let some rk := conts.get? root then
+                if untouched src off decl.fvarId rk then aliased := aliased.push (off, src, root)
         let xName ← getBinderName decl.fvarId
         let mut chosen : Option Name := none
-        for (_, src) in kept do
+        for src in kept.map (·.2) ++ aliased.map (·.2.1) do
           if chosen.isSome then break
           let sName ← getBinderName src
           if sName == xName then chosen := some sName; break
@@ -1123,12 +1168,16 @@ where
           let mut same := same
           for (off, src) in kept do
             if (← getBinderName src) == sName then same := same.insert (decl.fvarId, off)
+          for (off, src, root) in aliased do
+            if (← getBinderName src) == sName then
+              same := same.insert (decl.fvarId, off)
+              modify fun st => { st with pendingAliases := st.pendingAliases.push (root, src, off) }
           acc := (ctors.insert decl.fvarId, same)
-      go k jps all acc
-    | .jp decl k => go k jps all (← go decl.value jps all acc)
+      go k jps all conts acc
+    | .jp decl k => go k jps all conts (← go decl.value jps all conts acc)
     | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
-    | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => go k jps all acc
-    | .cases c => c.alts.foldlM (init := acc) fun acc alt => go alt.getCode jps all acc
+    | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => go k jps all conts acc
+    | .cases c => c.alts.foldlM (init := acc) fun acc alt => go alt.getCode jps all conts acc
     | .return .. | .jmp .. | .unreach .. => return acc
 
 /-- The field writes `sset x _ offset v ty` right after `x`'s constructor in `k`, with their types. -/
@@ -1308,6 +1357,12 @@ where
       emitCApp2 "lean_ctor_get_usize" fvarId i
 
   emitSproj (n : Nat) (offset : Nat) (fvarId : FVarId) : EmitM Unit := do
+    if (← read).fieldAliases.contains decl.fvarId then
+      -- The field itself, written in place (`planCtorInPlace`).
+      emit "#define "; emit decl.binderName; emit " (*("; emit decl.type.toCType; emit "*)("
+      emit fvarId; emit ".data + "; emit offset; emitLn "))"
+      modify fun st => { st with aliasNames := st.aliasNames.push decl.binderName }
+      return
     if let some s := (← get).inOutFields[(fvarId, offset)]? then
       -- An in-out field, in the variable the call was passed (`emitRefCall`).
       unless (← getBinderName decl.fvarId) == s do
@@ -1889,7 +1944,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             let tails ← withReader (fun ctx => { ctx with coalesced }) (planTailParams code)
             coalesced := tails.fold (init := coalesced) (·.insert ·)
             let code ← syncBinderNames code
-            let (ctorInPlace, sameFields) ←
+            let (ctorInPlace, sameFields, fieldAliases) ←
               withReader (fun ctx => { ctx with coalesced }) (planCtorInPlace code)
             coalesced := ctorInPlace.fold (init := coalesced) (·.insert ·)
             let code ← syncBinderNames code
@@ -1906,7 +1961,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
             let withPlans (x : EmitM Unit) : EmitM Unit :=
               withReader (fun ctx => { ctx with refCopies, coalesced, ctorInPlace, sameFields }) <|
                 withReader (fun ctx => { ctx with inOutRet, retFields, fnJps }) <|
-                  withReader (fun ctx => { ctx with elemFieldWrites, unbuiltCtors }) x
+                  withReader (fun ctx => { ctx with elemFieldWrites, unbuiltCtors, fieldAliases }) x
             withPlans do
               let mut readOnly ← readOnlyParams decl.name ps code
               -- A return writes an in-out field to its parameter.
@@ -1916,6 +1971,9 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
               emitCode code
     for p in refParams do
       emit "#undef "; emit p.binderName; emitLn ""
+    for n in (← get).aliasNames do
+      emit "#undef "; emit n; emitLn ""
+    modify fun st => { st with aliasNames := #[] }
     if refABI && isByRef decl.type then
       emit "#undef "; emit retValueName; emitLn ""
     for x in (← planGlobalReads code).toList do
