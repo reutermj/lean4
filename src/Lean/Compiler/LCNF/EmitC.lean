@@ -47,6 +47,17 @@ def Lean.Expr.toCType : Expr → String
     | some (_, ssize) => s!"lean_sstruct_{ssize}"
     | none => unreachable!
 
+/--
+The C type of a local variable of type `t`. C aligns a local array of 16 bytes or more to 16
+(System V x86-64 ABI 3.1.2), which lets vectorized loops over it use aligned loads folded into
+their operations; the struct type itself stays 8-aligned, so its size and how it is passed do not
+change.
+-/
+def Lean.Expr.toLocalCType (t : Expr) : String :=
+  match Lean.Expr.struct? t with
+  | some (_, size) => if size ≥ 16 then s!"_Alignas(16) {Lean.Expr.toCType t}" else Lean.Expr.toCType t
+  | none => Lean.Expr.toCType t
+
 def Lean.Expr.unboxOpName (t : Expr) : String :=
   match t with
   | usize => "lean_unbox_usize"
@@ -1320,7 +1331,7 @@ where
 
 
   declareVar (binderName : Name) (type : Expr) : EmitM Unit := do
-    emit type.toCType; emit " "; emit binderName; emit "; "
+    emit type.toLocalCType; emit " "; emit binderName; emit "; "
 
   declareParams (ps : Array (Param .impure)) : EmitM Unit := do
     ps.forM fun p => declareVar p.binderName p.type
@@ -1549,7 +1560,7 @@ where
         if isByRef p.type then
           let name ← EmitToString.toEmitString x
           if copies.contains (decl.fvarId, x) then
-            emit p.type.toCType; emit s!" _c{i} = {name}; "
+            emit p.type.toLocalCType; emit s!" _c{i} = {name}; "
             cargs := cargs.push s!"&_c{i}"
           else if (← read).globalReads.contains x then
             -- A constant table may be `const`: the callee only reads it, or it would be copied.
@@ -1683,7 +1694,7 @@ def emitTailCall (decl : LetDecl .impure) : EmitM Unit := do
         let p := ps[i]
         let arg := args[i]!
         unless paramEqArg p arg do
-          emit p.type.toCType; emit " _tmp_"; emit i; emit " = "; emit arg; emitLn ";"
+          emit p.type.toLocalCType; emit " _tmp_"; emit i; emit " = "; emit arg; emitLn ";"
 
       for h : i in 0...ps.size do
         let p := ps[i]
