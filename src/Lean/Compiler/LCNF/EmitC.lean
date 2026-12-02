@@ -305,6 +305,9 @@ def emitFileHeader : EmitM Unit := do
   emitLn ""
   emitLn "#include <lean/lean.h>"
   emitLn "#include <string.h>"
+  -- Struct values are copied with `__builtin_memcpy` rather than `memcpy`: under
+  -- `_FORTIFY_SOURCE`, glibc's `memcpy` is a checked call, which keeps the C compiler from turning
+  -- element reads and writes into loads and stores, and so from vectorizing loops over arrays.
   emitLns [
     "#if defined(__clang__)",
     "#pragma clang diagnostic ignored \"-Wunused-parameter\"",
@@ -817,15 +820,23 @@ The arguments passed by pointer (`usesRefABI`) that each call in `code` copies f
 variable, or a variable sharing its C variable (`planInPlaceWrites`), the code after the call uses,
 since the callee may write them in place, and a variable passed twice.
 -/
-partial def planRefCopies (code : Code .impure) : EmitM (Std.HashSet (FVarId × FVarId)) := do
+partial def planRefCopies (code : Code .impure) :
+    EmitM (Std.HashSet (FVarId × FVarId) × Array (FVarId × FVarId)) := do
   let jps := collectJps code
-  go code jps {}
+  go code jps ({}, #[])
 where
-  go (code : Code .impure) (jps : FVarIdMap (Code .impure)) (acc : Std.HashSet (FVarId × FVarId)) :
-      EmitM (Std.HashSet (FVarId × FVarId)) := do
+  /-
+  The second array: results `x` returned through `_ret` into the variable `y` of an argument passed
+  as it is, of the same type. The callee writes `_ret` only when it returns, after its last read of
+  the argument, and the caller no longer uses `y`, so `x` can be `y`: a loop taking an array and
+  returning it updated then writes it where it is, with no copy back.
+  -/
+  go (code : Code .impure) (jps : FVarIdMap (Code .impure))
+      (acc : Std.HashSet (FVarId × FVarId) × Array (FVarId × FVarId)) :
+      EmitM (Std.HashSet (FVarId × FVarId) × Array (FVarId × FVarId)) := do
     match code with
     | .let decl k =>
-      let mut acc := acc
+      let mut (copies, into) := acc
       if let .fap fn args := decl.value then
         if let some sig ← getImpureSignature? fn then
           if usesRefABI (← getEnv) sig && !(← isTailCall code) then
@@ -833,15 +844,20 @@ where
             for x in (usedFrom jps k).toList do
               usedNames := usedNames.insert (← getBinderName x)
             let mut passed : Std.HashSet Name := {}
+            let mut target : Option FVarId := none
             for p in sig.params, a in args do
               if isByRef p.type then
                 if let .fvar x := a then
                   let name ← getBinderName x
                   if usedNames.contains name || passed.contains name ||
                       (← read).globalReads.contains x then
-                    acc := acc.insert (decl.fvarId, x)
+                    copies := copies.insert (decl.fvarId, x)
+                  else if target.isNone && isByRef sig.type && (← getType x) == decl.type then
+                    target := some x
                   passed := passed.insert name
-      go k jps acc
+            if let some y := target then
+              into := into.push (decl.fvarId, y)
+      go k jps (copies, into)
     | .jp decl k => go k jps (← go decl.value jps acc)
     | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
     | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => go k jps acc
@@ -908,7 +924,7 @@ where
     if decl.type.isStruct then
       -- The `sset`s that follow fill the fields; zero the padding between them, as C code
       -- reading the bytes may compare or copy them.
-      emit "memset(&"; emit decl.binderName; emit ", 0, sizeof("; emit decl.binderName; emitLn "));"
+      emit "__builtin_memset(&"; emit decl.binderName; emit ", 0, sizeof("; emit decl.binderName; emitLn "));"
     else if info.size == 0 && info.usize == 0 && info.ssize == 0 then do
       withEmitAssignment do emitCApp1 "lean_box" info.cidx
     else do
@@ -953,11 +969,11 @@ where
       | some (_, ssize) => toString ssize
       | none => s!"sizeof({nm})"
     if (← getType fvarId).isStruct then
-      emit "memcpy(&"; emit decl.binderName; emit ", "; emit fvarId; emit ".data + "; emit offset
+      emit "__builtin_memcpy(&"; emit decl.binderName; emit ", "; emit fvarId; emit ".data + "; emit offset
       emit ", "; emit size; emitLn ");"
     else if decl.type.isStruct then
       -- A struct field of a constructor object: its bytes are in the object's scalar area.
-      emit "memcpy(&"; emit decl.binderName; emit ", (uint8_t*)lean_ctor_obj_cptr("; emit fvarId
+      emit "__builtin_memcpy(&"; emit decl.binderName; emit ", (uint8_t*)lean_ctor_obj_cptr("; emit fvarId
       emit ") + "; emit (offsetExpression n offset); emit ", "; emit size; emitLn ");"
     else
       withEmitAssignment do
@@ -990,7 +1006,7 @@ where
     if let some (Arg.fvar s, i, v?) := unboxedArrayAccessArgs? fn args then
       if (← getType s).isStruct then
         if v?.isNone then
-          emit "memcpy(&"; emit decl.binderName; emit ", "; emit s; emit ".data + "; emit i
+          emit "__builtin_memcpy(&"; emit decl.binderName; emit ", "; emit s; emit ".data + "; emit i
           emit " * sizeof("; emit decl.binderName; emit "), sizeof("; emit decl.binderName
           emitLn "));"
           return
@@ -998,7 +1014,7 @@ where
           unless (← read).inPlace.contains decl.fvarId do
             emit decl.binderName; emit " = "; emit s; emitLn ";"
           -- An in-place write's result names the array written (`planInPlaceWrites`).
-          emit "memcpy("; emit decl.fvarId; emit ".data + "; emit i; emit " * sizeof("; emit v
+          emit "__builtin_memcpy("; emit decl.fvarId; emit ".data + "; emit i; emit " * sizeof("; emit v
           emit "), &"; emit v; emit ", sizeof("; emit v; emitLn "));"
           return
     let some sig ← getImpureSignature? fn | unreachable!
@@ -1080,12 +1096,12 @@ where
       if unboxedArrayAttr.hasTag (← getEnv) typeName then
         -- An `[unboxed_array]` boxes to a byte array object, which has room for any length.
         withEmitAssignment do emitCApp3 "lean_alloc_sarray" 1 ssize ssize
-        emit "memcpy(lean_sarray_cptr("; emit decl.binderName; emit "), "; emit fvarId
+        emit "__builtin_memcpy(lean_sarray_cptr("; emit decl.binderName; emit "), "; emit fvarId
         emitLn s!".data, {ssize});"
         return
       -- The boxed form is the constructor object the structure would otherwise be.
       withEmitAssignment do emitCApp3 "lean_alloc_ctor" 0 0 ssize
-      emit "memcpy(lean_ctor_scalar_cptr("; emit decl.binderName; emit "), "; emit fvarId
+      emit "__builtin_memcpy(lean_ctor_scalar_cptr("; emit decl.binderName; emit "), "; emit fvarId
       emitLn s!".data, {ssize});"
     else
       withEmitAssignment do
@@ -1094,10 +1110,10 @@ where
   emitUnbox (fvarId : FVarId) : EmitM Unit := do
     if let some (typeName, ssize) := decl.type.struct? then
       if unboxedArrayAttr.hasTag (← getEnv) typeName then
-        emit "memcpy("; emit decl.binderName; emit ".data, lean_sarray_cptr("; emit fvarId
+        emit "__builtin_memcpy("; emit decl.binderName; emit ".data, lean_sarray_cptr("; emit fvarId
         emitLn s!"), {ssize});"
         return
-      emit "memcpy("; emit decl.binderName; emit ".data, lean_ctor_scalar_cptr("; emit fvarId
+      emit "__builtin_memcpy("; emit decl.binderName; emit ".data, lean_ctor_scalar_cptr("; emit fvarId
       emitLn s!"), {ssize});"
     else
       withEmitAssignment do
@@ -1155,7 +1171,7 @@ def emitTailCall (decl : LetDecl .impure) : EmitM Unit := do
           emit p.binderName; emit " = _tmp_"; emit i; emitLn ";"
   else
     for p in ps, arg in args do
-      unless paramEqArg p arg do
+      unless paramEqArg p arg || (← sameVariable p arg) do
         emit p.binderName; emit " = "; emit arg; emitLn ";"
   emitLn "goto _start;"
 where
@@ -1181,6 +1197,12 @@ where
         if paramEqArg p args[j] then
           return true
     return false
+
+  /-- Whether `arg` is `p`'s C variable, as a result written into its argument's (`planRefCopies`). -/
+  sameVariable (p : Param .impure) (arg : Arg .impure) : EmitM Bool := do
+    match arg with
+    | .fvar x => return (← getBinderName x) == p.binderName
+    | .erased => return false
 
   paramEqArg (p : Param .impure) (arg : Arg .impure) : Bool :=
     match arg with
@@ -1267,10 +1289,10 @@ where
       | some (_, ssize) => toString ssize
       | none => s!"sizeof({nm})"
     if (← getType fvarId).isStruct then
-      emit "memcpy("; emit fvarId; emit ".data + "; emit offset; emit ", &"; emit y
+      emit "__builtin_memcpy("; emit fvarId; emit ".data + "; emit offset; emit ", &"; emit y
       emit ", "; emit size; emitLn ");"
     else if ty.isStruct then
-      emit "memcpy((uint8_t*)lean_ctor_obj_cptr("; emit fvarId; emit ") + "
+      emit "__builtin_memcpy((uint8_t*)lean_ctor_obj_cptr("; emit fvarId; emit ") + "
       emit (offsetExpression i offset); emit ", &"; emit y; emit ", "; emit size; emitLn ");"
     else
       emitCApp3 ty.ssetOpName fvarId (offsetExpression i offset) y
@@ -1314,7 +1336,9 @@ where
 
   emitReturn (fvarId : FVarId) : EmitM Unit := do
     if (← read).retByRef then
-      emit "*_ret = "; emit fvarId; emitLn "; return;"
+      -- A caller may pass the argument's own storage as `_ret` (`planRefCopies`): the result is
+      -- then there already, and copying it onto itself would cost as much as a large loop.
+      emit "if (_ret != &"; emit fvarId; emit ") *_ret = "; emit fvarId; emitLn "; return;"
     else
       emit "return "; emit fvarId; emitLn ";"
 
@@ -1412,8 +1436,13 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           let (inPlace, coalesced) ← planInPlaceWrites code
           withReader (fun ctx => { ctx with inPlace, coalesced }) do
             let code ← syncBinderNames code
-            let refCopies ← planRefCopies code
-            withReader (fun ctx => { ctx with refCopies }) do
+            let (refCopies, into) ← planRefCopies code
+            let mut coalesced := coalesced
+            for (x, y) in into do
+              renameBinder x (← getBinderName y)
+              coalesced := coalesced.insert x
+            let code ← syncBinderNames code
+            withReader (fun ctx => { ctx with refCopies, coalesced }) do
               emitCode code
     for p in refParams do
       emit "#undef "; emit p.binderName; emitLn ""
@@ -1456,7 +1485,7 @@ def emitDeclInit (decl : Decl .impure) (isBuiltin : Bool) : EmitM Unit := do
       emitCName decl.name
       if let some (_, ssize) := decl.type.struct? then
         emitLn ";"
-        emit "memcpy("; emitCName decl.name
+        emit "__builtin_memcpy("; emitCName decl.name
         emitLn s!".data, lean_ctor_scalar_cptr(lean_io_result_get_value(res)), {ssize});"
       else if decl.type.isScalar then
         emitLn <| " = " ++ decl.type.unboxOpName ++ "(lean_io_result_get_value(res));"
