@@ -30,6 +30,32 @@ builtin_initialize unboxedArrayAttr : TagAttribute ←
     "pass and store a structure of a fixed-size array of scalars by value, as a C array"
     (fun _ => pure ()) (applicationTime := .beforeElaboration)
 
+/--
+The C library functions a call can compile to (`c_call`): each a pure function of its arguments
+that reads at most the bytes its length bounds, so that a Lean definition can state exactly what
+it computes. `strnlen s n`: the bytes of `s` before its first zero, at most `n`.
+-/
+def cCallFunctions : List Name := [`strnlen]
+
+/--
+`@[c_call f]` on a function of an `[unboxed_array]` of bytes and a `USize` bound compiles its calls to
+the C library function `f` (`cCallFunctions`), passing the array's bytes by address, as C passes
+an array. The definition is its meaning: the function is compiled from it as usual, for the
+interpreter and for other callers, and `f` must compute the same, which is trusted as `@[extern]`
+is.
+-/
+@[builtin_doc]
+builtin_initialize cCallAttr : ParametricAttribute Name ←
+  registerParametricAttribute {
+    name := `c_call
+    descr := "compile calls to a C library function that computes the same as the definition"
+    getParam := fun _ stx => do
+      let f := (← Attribute.Builtin.getIdent stx).getId.eraseMacroScopes
+      unless cCallFunctions.contains f do
+        throwError "`c_call` supports {cCallFunctions}, not `{f}`"
+      return f
+  }
+
 /-- Whether `f` reads or writes an element of an `[unboxed_array]` (`Lean.Compiler.uarrGet*` and
 `uarrSet*`). -/
 def isUnboxedArrayAccess (f : Name) : Bool :=

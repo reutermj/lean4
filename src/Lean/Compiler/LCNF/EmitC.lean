@@ -1236,6 +1236,8 @@ where
           emit "__builtin_memcpy("; emit decl.fvarId; emit ".data + "; emit i; emit " * sizeof("; emit v
           emit "), &"; emit v; emit ", sizeof("; emit v; emitLn "));"
           return
+    if let some cfn := cCallAttr.getParam? (← getEnv) fn then
+      return ← emitCCall cfn args
     let some sig ← getImpureSignature? fn | unreachable!
     let ps := sig.params
     if usesRefABI (← getEnv) sig then
@@ -1263,6 +1265,18 @@ where
               |>.unzip
           emit "("; emitArgs args; emit ")"
       | _ => throwError s!"failed to emit extern application '{fn}'"
+
+  /-- A call compiled to the C library function `cfn` (`c_call`). -/
+  emitCCall (cfn : Name) (args : Array (Arg .impure)) : EmitM Unit := do
+    match cfn, args with
+    | `strnlen, #[.fvar s, n] =>
+      withEmitAssignment do
+        emit "strnlen((const char*)"; emit s; emit ".data, "; emit n; emit ")"
+      -- What `strnlen` guarantees, which the C compiler does not know of a library call: indices
+      -- below the length are then below `n`, and a check of them against the array's size,
+      -- which `n` usually is, can go.
+      emit "if ("; emit decl.binderName; emit " > "; emit n; emitLn ") __builtin_unreachable();"
+    | _, _ => throwError "unsupported `c_call` of `{cfn}` with {args.size} arguments"
 
   /-- A call passing large struct values by pointer (`usesRefABI`). -/
   emitRefCall (fn : Name) (sig : Signature .impure) (args : Array (Arg .impure)) : EmitM Unit := do

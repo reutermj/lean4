@@ -70,26 +70,29 @@ partial def callsSelf (self : Name) (code : Code .pure) : Bool :=
   | .jmp .. | .return .. | .unreach .. => false
 
 /--
-The calls at the start of `code`, before it branches, whose arguments are invariant (in `inv`) or
-earlier such calls: worth computing once when they call a definition, rather than a constructor
-or a primitive that compiles to an instruction or two.
+The calls at the start of `code`, before it branches, whose arguments are invariant (in `inv`),
+literals bound there, or earlier such calls: worth computing once when they call a definition,
+rather than a constructor or a primitive that compiles to an instruction or two. Also the literals,
+which the wrapper binds again for the calls, as in `strnlen s 44`.
 -/
 partial def entryCalls (self : Name) (inv : FVarIdSet) (code : Code .pure) :
-    CompilerM (Array (LetDecl .pure)) := do
-  let rec go (inv : FVarIdSet) (code : Code .pure) (acc : Array (LetDecl .pure)) :
-      CompilerM (Array (LetDecl .pure)) := do
+    CompilerM (Array (LetDecl .pure) × Array (LetDecl .pure)) := do
+  let rec go (inv : FVarIdSet) (code : Code .pure) (lits acc : Array (LetDecl .pure)) :
+      CompilerM (Array (LetDecl .pure) × Array (LetDecl .pure)) := do
     match code with
     | .let decl k =>
+      if decl.value matches .lit _ then
+        return ← go (inv.insert decl.fvarId) k (lits.push decl) acc
       if let .const f _ args := decl.value then
         -- A call with no variable argument is a closed term, computed once already.
         if f != self && args.any (· matches .fvar _) &&
             args.all (fun | .fvar x => inv.contains x | _ => true) && (← worthHoisting f) then
-          return ← go (inv.insert decl.fvarId) k (acc.push decl)
-      go inv k acc
+          return ← go (inv.insert decl.fvarId) k lits (acc.push decl)
+      go inv k lits acc
     -- Declaring a local function or join point runs nothing.
-    | .jp _ k | .fun _ k => go inv k acc
-    | _ => return acc
-  go inv code #[]
+    | .jp _ k | .fun _ k => go inv k lits acc
+    | _ => return (lits, acc)
+  go inv code #[] #[]
 where
   worthHoisting (f : Name) : CompilerM Bool := do
     let env ← getEnv
@@ -154,7 +157,7 @@ def Decl.hoistInvariants (decl : Decl .pure) : CompilerM (Array (Decl .pure)) :=
   let inv : FVarIdSet := decl.params.zip invMask |>.foldl (init := {}) fun s (p, b) =>
     if b then s.insert p.fvarId else s
   if inv.isEmpty then return #[decl]
-  let hoisted ← entryCalls decl.name inv code
+  let (lits, hoisted) ← entryCalls decl.name inv code
   if hoisted.isEmpty then return #[decl]
   trace[Compiler.hoistInvariants] "{decl.name}: hoisting {hoisted.map (·.binderName)}"
   let worker := decl.name ++ `_hoist
@@ -171,13 +174,18 @@ def Decl.hoistInvariants (decl : Decl .pure) : CompilerM (Array (Decl .pure)) :=
   -- The wrapper: the original signature, computing the hoisted values for the worker.
   let wrapper : InternalizeM .pure (Decl .pure) := do
     let params ← decl.params.mapM internalizeParam
+    -- The literals stay in the worker too, where its code may compare against them.
+    let litLets ← lits.mapM fun l => do
+      let d ← mkAuxLetDecl (← normLetValue l.value) l.binderName
+      addFVarSubst l.fvarId d.fvarId
+      return d
     let lets ← hoisted.mapM fun h => do
       let value ← normLetValue h.value
       let d ← mkAuxLetDecl value h.binderName
       addFVarSubst h.fvarId d.fvarId
       return d
     let call ← mkAuxLetDecl (.const worker [] (params.map (·.toArg) ++ lets.map (.fvar ·.fvarId)))
-    let body := lets.foldr (init := .let call (.return call.fvarId)) fun d c => .let d c
+    let body := (litLets ++ lets).foldr (init := .let call (.return call.fvarId)) fun d c => .let d c
     let decl := { decl with params, value := .code body, inlineAttr? := some .inline,
                             recursive := false }
     decl.saveMono
