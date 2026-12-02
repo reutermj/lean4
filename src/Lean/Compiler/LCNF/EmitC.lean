@@ -1218,10 +1218,8 @@ where
 
   emitFap (fn : Name) (args : Array (Arg .impure)) : EmitM Unit := do
     if (← read).globalReads.contains decl.fvarId then
-      let cname ← toCName fn
-      emit s!"lean_struct_once(&{cname}, &{toOnceTokenName cname}, {← toCInitName fn}_into);"
-      emitLn ""
-      emit "#define "; emit decl.binderName; emitLn s!" ({cname})"
+      -- Initialized at the function's entry (`emitDecl`).
+      emit "#define "; emit decl.binderName; emitLn s!" ({← toCName fn})"
       return
     -- An element of an `[unboxed_array]` value, read or written in place.
     if let some (Arg.fvar s, i, v?) := unboxedArrayAccessArgs? fn args then
@@ -1652,10 +1650,21 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
         ps.size.forM fun i _ => do
           let p := ps[i]
           emit "lean_object* "; emit p.binderName; emit " = _args["; emit i; emitLn "];"
+      -- The constant tables the function reads (`planGlobalReads`), initialized once on entry
+      -- rather than checked at each read: a loop reading one would test its initialization on
+      -- every iteration. Initializing a constant has no effect but its value.
+      let globalReads ← planGlobalReads code
+      let mut initialized : NameSet := {}
+      for x in globalReads.toList do
+        let some xDecl ← findLetDecl? (pu := .impure) x | continue
+        let .fap fn _ := xDecl.value | continue
+        if initialized.contains fn then continue
+        initialized := initialized.insert fn
+        let cname ← toCName fn
+        emitLn s!"lean_struct_once(&{cname}, &{toOnceTokenName cname}, {← toCInitName fn}_into);"
       -- goto marker for tail recursion
       emitLn "_start:"
       withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps, retByRef := retRef }) do
-        let globalReads ← planGlobalReads code
         withReader (fun ctx => { ctx with globalReads }) do
           let (inPlace, coalesced) ← planInPlaceWrites code
           withReader (fun ctx => { ctx with inPlace, coalesced }) do
