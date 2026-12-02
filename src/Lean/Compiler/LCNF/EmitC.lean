@@ -567,6 +567,26 @@ def planConstTables : EmitM Unit := do
       if bytes.size == ssize then tables := tables.insert d.name bytes
   modify fun s => { s with constTables := tables }
 
+/--
+For each parameter of `name`, whether it is a `Bool`, which C declares `_Bool`: the C compiler then
+knows it is 0 or 1, as C's `bool`, and treats a loop's toggled flag as C's (Clang merges it with
+the index's parity, which it does not for a byte it must test against 0). Passed as `uint8_t` is,
+a zero-extended byte, so a module that declares it `uint8_t`, not seeing the function's mono
+declaration, calls it alike. Not for extern and exported functions, whose C types are their own.
+-/
+def boolParamFlags (name : Name) (params : Array (Param .impure)) : EmitM (Array Bool) := do
+  let env ← getEnv
+  let none' := params.map fun _ => false
+  if (getExternAttrData? env name).isSome || (getExportNameFor? env name).isSome then return none'
+  let some mono ← getMonoDecl? name | return none'
+  if mono.params.size != params.size then return none'
+  return (mono.params.zip params).map fun (m, p) =>
+    m.type.isConstOf ``Bool && p.type == ImpureType.uint8
+
+/-- `ty`'s C type, `_Bool` for a `Bool` parameter (`boolParamFlags`). -/
+def paramCType (ty : Expr) (isBool : Bool) : String :=
+  if isBool then "_Bool" else ty.toCType
+
 def emitFnDecls : EmitM Unit := do
   (← getOtherModuleDecls).forM fun sig => do
     match getExternNameFor (← getEnv) `c sig.name with
@@ -624,10 +644,14 @@ where
     emit <| (if retRef then "void" else sig.type.toCType) ++ " " ++ cppBaseName
     unless ps.isEmpty do
       emit "("
+      let flags ← boolParamFlags sig.name ps
       -- We omit void parameters, note that they are guaranteed not to occur in boxed functions
+      let flags := (ps.zip flags).filter (!·.1.type.isVoid) |>.map (·.2)
       let ps := paramsWithoutVoid ps
       -- We omit erased parameters for extern constants
-      let ps := if isExternC env sig.name then paramsWithoutErased ps else ps
+      let (ps, flags) := if isExternC env sig.name then
+          ((ps.zip flags).filter (!·.1.type.isErased)).unzip
+        else (ps, flags)
       if ps.size > closureMaxArgs && isBoxedName sig.name then
         emit "lean_object**"
       else
@@ -636,7 +660,7 @@ where
           if ps.size > 0 then emit ", "
         ps.size.forM fun i _ => do
           if i > 0 then emit ", "
-          emit ps[i].type.toCType
+          emit (paramCType ps[i].type (flags[i]?.getD false))
           if refABI && isByRef ps[i].type then emit "*"
       emit ")"
     emitLn ";"
@@ -1801,7 +1825,12 @@ where
   emitCases (cs : Cases .impure) : EmitM Unit := do
     match ← isIf cs with
     | some (tag, t, e) =>
-      emit "if ("; emitTag cs.discr; emit " == "; emit tag; emitLn ")";
+      -- A test for zero as `!x`: on a `_Bool` (`boolParamFlags`) Clang then keeps the flag a
+      -- truth value, which it can merge with an index's parity, where `x == 0` widens it to a byte.
+      if tag == 0 then
+        emit "if (!"; emitTag cs.discr; emitLn ")"
+      else
+        emit "if ("; emitTag cs.discr; emit " == "; emit tag; emitLn ")"
       emitCode t
       emitLn "else"
       emitCode e
@@ -1898,6 +1927,8 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
     else
       emit baseName
       emit "("
+      let flags ← boolParamFlags decl.name ps
+      let flags := (ps.zip flags).filter (!·.1.type.isVoid) |>.map (·.2)
       let ps := paramsWithoutVoid ps
       if ps.size > closureMaxArgs && isBoxedName decl.name then
         emit "lean_object** _args"
@@ -1911,7 +1942,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
           if refABI && isByRef p.type then
             emit p.type.toCType; emit "* "; emit p.binderName; emit "ref"
           else
-            emit p.type.toCType; emit " "; emit p.binderName
+            emit (paramCType p.type (flags[i]?.getD false)); emit " "; emit p.binderName
       emit ")"
 
     withEmitBlock do
