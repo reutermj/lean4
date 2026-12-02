@@ -94,10 +94,22 @@ def visitLet (decl : LetDecl .pure) : M (Array (LetDecl .pure) × LetDecl .pure)
         (.const (getName f.info) [] #[.erased, .erased, .fvar f.struct, iu, .fvar es.fvarId]))
     return (lets, ← decl.updateValue (.const (getName f.info) [] #[.erased, .fvar f.struct, iu]))
   | .const ``Array.set _ #[_, a, i, v, _] | .const ``Array.uset _ #[_, a, i, v, _] =>
-    if let some f := field? a then
-      let indexIsUSize := decl.value matches .const ``Array.uset ..
-      modify fun s => { s with sets := s.sets.insert decl.fvarId { field := f, index := i, indexIsUSize, value := v } }
-    return (#[], decl)
+    let some f := field? a | return (#[], decl)
+    -- The write makes the struct with that element, whose field the written array is: reads of
+    -- it, and the constructor of it, then use that struct (`S.mk (Array.uset a ..)` may already
+    -- have become the array alone, as `proj[0] (S.mk d) = d` simplifies).
+    let n ← mkLetDecl `_n (mkConst ``USize) (.lit (.usize f.info.length.toUInt64))
+    let (lets, iu) ← toUSize i (decl.value matches .const ``Array.uset ..)
+    let args := if f.info.kind == 6 then none else some #[.erased, .fvar f.struct, .fvar n.fvarId, iu, v]
+    let (esLets, args) ← match args with
+      | some args => pure (#[], args)
+      | none => do
+        let es ← elemSizeDecl f.info
+        pure (#[es], #[.erased, .erased, .fvar f.struct, .fvar n.fvarId, iu, v, .fvar es.fvarId])
+    let s' ← mkLetDecl `_s (mkConst f.typeName) (.const (setName f.info) [] args)
+    let field := { f with struct := s'.fvarId }
+    modify fun s => { s with fields := s.fields.insert decl.fvarId field }
+    return ((lets.push n ++ esLets).push s', ← decl.updateValue (.proj f.typeName 0 s'.fvarId))
   | .const ctor _ args =>
     -- `S.mk` of the array field of an `s : S`, as it is or with one element set.
     let some (.ctorInfo ctorVal) := (← getEnv).find? ctor | return (#[], decl)
