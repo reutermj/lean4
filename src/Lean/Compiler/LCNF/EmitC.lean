@@ -1471,6 +1471,16 @@ where
       -- below the length are then below `n`, and a check of them against the array's size,
       -- which `n` usually is, can go.
       emit "if ("; emit decl.binderName; emit " > "; emit n; emitLn ") __builtin_unreachable();"
+    | `memcmp, #[.fvar a, .fvar b, n] | `strncmp, #[.fvar a, .fvar b, n] =>
+      let some (_, size) := (← getType a).struct? | throwError "`c_call` of `{cfn}` on a non-array"
+      -- The bound clamped to the arrays, which C would read past, and C's sign of any size made
+      -- the -1, 0 or 1 the definition returns.
+      withEmitAssignment do
+        emit (if cfn == `memcmp then "memcmp(" else "strncmp((const char*)"); emit a; emit ".data, "
+        if cfn == `strncmp then emit "(const char*)"
+        emit b; emit ".data, "; emit n; emit s!" < {size} ? "; emit n; emit s!" : {size})"
+      emit decl.binderName; emit " = (uint32_t)(((int32_t)"; emit decl.binderName; emit " > 0) - ((int32_t)"
+      emit decl.binderName; emitLn " < 0));"
     | _, _ => throwError "unsupported `c_call` of `{cfn}` with {args.size} arguments"
 
   /-- A call passing large struct values by pointer (`usesRefABI`). -/

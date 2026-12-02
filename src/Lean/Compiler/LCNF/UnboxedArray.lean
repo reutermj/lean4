@@ -33,12 +33,14 @@ builtin_initialize unboxedArrayAttr : TagAttribute ←
 /--
 The C library functions a call can compile to (`c_call`): each a pure function of its arguments
 that reads at most the bytes its length bounds, so that a Lean definition can state exactly what
-it computes. `strnlen s n`: the bytes of `s` before its first zero, at most `n`.
+it computes. `strnlen s n`: the bytes of `s` before its first zero, at most `n`. `memcmp a b n` and
+`strncmp a b n`, of two arrays of the same type: the sign of their first difference, as -1, 0
+or 1, with `n` at most the arrays' size.
 -/
-def cCallFunctions : List Name := [`strnlen]
+def cCallFunctions : List Name := [`strnlen, `memcmp, `strncmp]
 
 /--
-`@[c_call f]` on a function of an `[unboxed_array]` of bytes and a `USize` bound compiles its calls to
+`@[c_call f]` on a function of `[unboxed_array]`s of bytes and a `USize` bound compiles its calls to
 the C library function `f` (`cCallFunctions`), passing the array's bytes by address, as C passes
 an array. The definition is its meaning: the function is compiled from it as usual, for the
 interpreter and for other callers, and `f` must compute the same, which is trusted as `@[extern]`
