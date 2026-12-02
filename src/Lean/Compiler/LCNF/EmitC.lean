@@ -210,8 +210,46 @@ structure State where
   the result's variable and the field's offset, and that variable's name.
   -/
   inOutFields : Std.HashMap (FVarId × Nat) Name := {}
+  /--
+  The scalar arrays of the current function known not to be shared, whose writes need no check
+  (`emitSarraySet`): results of writes, which nothing has incremented since, and the arrays a loop
+  writes, made exclusive once on entering it (`sarraySetTargets`).
+  -/
+  exclusive : FVarIdHashSet := {}
+  /-- The arrays the current function's writes write, and those its join points' writes do. -/
+  setTargets : FVarIdHashSet := {}
 
 abbrev EmitM := ReaderT Context StateRefT State CompilerM
+
+/-- The C functions writing an element of a scalar array that have an `_excl` variant, for an array
+not shared (`State.exclusive`). -/
+def sarraySetters : List String :=
+  ["lean_byte_array_uset", "lean_byte_array_uset_u16", "lean_byte_array_uset_u32",
+   "lean_byte_array_uset_u64", "lean_byte_array_uset_f32", "lean_float_array_uset"]
+
+/-- The C function `fn` is, if it is a standard extern. -/
+def externCName? (env : Environment) (fn : Name) : Option String :=
+  match getExternAttrData? env fn |>.bind (getExternEntryFor · `c) with
+  | some (.standard _ c) => some c
+  | _ => none
+
+/-- The arrays `code` writes with `sarraySetters`. -/
+partial def sarraySetTargets (env : Environment) (code : Code .impure)
+    (acc : FVarIdHashSet := {}) : FVarIdHashSet :=
+  match code with
+  | .let decl k =>
+    let acc := match decl.value with
+      | .fap fn args =>
+        match externCName? env fn, args[0]? with
+        | some c, some (Arg.fvar x) => if sarraySetters.contains c then acc.insert x else acc
+        | _, _ => acc
+      | _ => acc
+    sarraySetTargets env k acc
+  | .jp decl k => sarraySetTargets env k (sarraySetTargets env decl.value acc)
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => sarraySetTargets env alt.getCode acc
+  | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => sarraySetTargets env k acc
+  | .return .. | .jmp .. | .unreach .. => acc
 
 @[inline] def getModName : EmitM Name := return (← read).modName
 
@@ -1506,6 +1544,13 @@ where
           ps.zip args
             |>.filter (fun (p, _) => !(p.type.isVoid || p.type.isErased))
             |>.unzip
+        -- A write of a scalar array known not to be shared skips the check; its result is not
+        -- shared either.
+        let excl := (← get).exclusive
+        let known := match args[0]? with
+          | some (Arg.fvar x) => excl.contains x
+          | _ => false
+        let fn := if sarraySetters.contains fn && known then fn ++ "_excl" else fn
         emit fn; emit "("
         for h : i in 0...args.size do
           if i > 0 then emit ", "
@@ -1705,8 +1750,59 @@ where
     emitLn ";"
     return ret
 
+/-- The variables of `code` incremented somewhere in it. -/
+partial def incrementedVars (code : Code .impure) (acc : FVarIdHashSet := {}) : FVarIdHashSet :=
+  match code with
+  | .inc x _ _ _ k _ => incrementedVars k (acc.insert x)
+  | .let _ k | .del (k := k) .. | .dec (k := k) .. | .setTag (k := k) .. | .sset (k := k) ..
+  | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => incrementedVars k acc
+  | .jp decl k => incrementedVars k (incrementedVars decl.value acc)
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => incrementedVars alt.getCode acc
+  | .return .. | .jmp .. | .unreach .. => acc
+
+/--
+The scalar arrays of `code` not shared where they are visible: the results of writes, the parameters
+`entry` made exclusive on entry, and the join points' parameters that writes write, made exclusive
+at each jump (`ensureExclusiveArg`); in each case unless something increments them. A variable is
+bound once, so only an increment can share its array.
+-/
+partial def exclusiveVars (env : Environment) (code : Code .impure) (entry : Array FVarId)
+    (targets : FVarIdHashSet) : FVarIdHashSet :=
+  let incs := incrementedVars code
+  let made := go code (entry.foldl (·.insert ·) {})
+  made.fold (init := {}) fun acc x => if incs.contains x then acc else acc.insert x
+where
+  go (code : Code .impure) (acc : FVarIdHashSet) : FVarIdHashSet :=
+    match code with
+    | .let decl k =>
+      let acc := match decl.value with
+        | .fap fn _ => match externCName? env fn with
+          | some c => if sarraySetters.contains c then acc.insert decl.fvarId else acc
+          | none => acc
+        | _ => acc
+      go k acc
+    | .jp decl k =>
+      let acc := decl.params.foldl (init := acc) fun acc p =>
+        if targets.contains p.fvarId then acc.insert p.fvarId else acc
+      go k (go decl.value acc)
+    | .cases c => c.alts.foldl (init := acc) fun acc alt => go alt.getCode acc
+    | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+    | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => go k acc
+    | .return .. | .jmp .. | .unreach .. => acc
+
+/-- Makes the argument `arg` for a parameter `p` written as a scalar array exclusive, unless it is
+known to be, so that the loop or join point it enters writes it without checks. -/
+def ensureExclusiveArg (p : FVarId) (arg : Arg .impure) : EmitM Unit := do
+  let x ← match arg with
+    | .fvar x => pure x
+    | .erased => return
+  unless (← get).setTargets.contains p && !(← get).exclusive.contains x do return
+  emit x; emit " = lean_sarray_ensure_exclusive("; emit x; emitLn ");"
+
 def emitTailCall (decl : LetDecl .impure) : EmitM Unit := do
   let .fap _ args := decl.value | unreachable!
+  for p in ← getCurrParams, arg in args do
+    unless p.borrow do ensureExclusiveArg p.fvarId arg
   let ps ← getCurrParams
   assert! ps.size == args.size
   let (ps, args) := ps.zip args |>.filter (fun (p, _) => !p.type.isVoid) |>.unzip
@@ -1931,6 +2027,8 @@ where
     if args.size != ps.size then
       throwError "invalid jump"
     for arg in args, p in ps do
+      ensureExclusiveArg p.fvarId arg
+    for arg in args, p in ps do
       -- A parameter that names its argument's variable (`planInPlaceWrites`) is assigned already.
       let same ← match arg with
         | .fvar x => pure ((← getBinderName x) == (← getBinderName p.fvarId))
@@ -2030,6 +2128,14 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
         let cname ← toCName fn
         emitLn s!"lean_struct_once(&{cname}, &{toOnceTokenName cname}, {← toCInitName fn}_into);"
       -- goto marker for tail recursion
+      -- The arrays the function's loops write, owned, made exclusive once on entry
+      -- (`exclusiveVars`).
+      let targets := sarraySetTargets env code
+      let entry := ps.filter fun p => !p.borrow && targets.contains p.fvarId && p.type.isObj
+      for p in entry do
+        emit p.binderName; emit " = lean_sarray_ensure_exclusive("; emit p.binderName; emitLn ");"
+      modify fun s => { s with setTargets := targets,
+                               exclusive := exclusiveVars env code (entry.map (·.fvarId)) targets }
       emitLn "_start:"
       withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps, retByRef := retRef }) do
         withReader (fun ctx => { ctx with globalReads }) do

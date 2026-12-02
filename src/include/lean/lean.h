@@ -1334,6 +1334,12 @@ static inline lean_object * lean_byte_array_uset(lean_obj_arg a, size_t i, uint8
     return r;
 }
 
+/* `lean_byte_array_uset` of an array the compiler knows is not shared (`EmitC`'s `exclusive`). */
+static inline lean_object * lean_byte_array_uset_excl(lean_obj_arg a, size_t i, uint8_t v) {
+    lean_sarray_cptr(a)[i] = v;
+    return a;
+}
+
 /* A 2, 4 or 8 byte scalar at element index `i` of a byte array (`ByteArray.ugetU32` ...). */
 #define LEAN_BYTE_ARRAY_SCALAR(SUFFIX, T)                                                   \
 static inline T lean_byte_array_uget_##SUFFIX(b_lean_obj_arg a, size_t i) {                \
@@ -1345,6 +1351,10 @@ static inline lean_obj_res lean_byte_array_uset_##SUFFIX(lean_obj_arg a, size_t 
     lean_obj_res r = lean_sarray_ensure_exclusive(a);                                       \
     memcpy(lean_sarray_cptr(r) + i * sizeof(T), &v, sizeof(T));                             \
     return r;                                                                               \
+}                                                                                           \
+static inline lean_obj_res lean_byte_array_uset_##SUFFIX##_excl(lean_obj_arg a, size_t i, T v) { \
+    memcpy(lean_sarray_cptr(a) + i * sizeof(T), &v, sizeof(T));                             \
+    return a;                                                                               \
 }
 LEAN_BYTE_ARRAY_SCALAR(u16, uint16_t)
 LEAN_BYTE_ARRAY_SCALAR(u32, uint32_t)
@@ -1416,6 +1426,12 @@ static inline lean_obj_res lean_float_array_uset(lean_obj_arg a, size_t i, doubl
     double * it = lean_float_array_cptr(r) + i;
     *it = d;
     return r;
+}
+
+/* `lean_float_array_uset` of an array the compiler knows is not shared (`EmitC`'s `exclusive`). */
+static inline lean_obj_res lean_float_array_uset_excl(lean_obj_arg a, size_t i, double d) {
+    lean_float_array_cptr(a)[i] = d;
+    return a;
 }
 
 static inline lean_obj_res lean_float_array_fset(lean_obj_arg a, b_lean_obj_arg i, double d) {
