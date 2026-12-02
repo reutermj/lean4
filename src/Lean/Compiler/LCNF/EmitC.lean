@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Compiler.LCNF.CompilerM
 import Lean.Compiler.LCNF.UnboxedArray
+import Lean.Compiler.LCNF.InOutResult
 import Lean.Compiler.LCNF.EmitUtil
 import Lean.Compiler.NameMangling
 import Lean.Compiler.LCNF.PhaseExt
@@ -149,6 +150,22 @@ structure Context where
   -/
   ctorInPlace : FVarIdHashSet := {}
   sameFields : Std.HashSet (FVarId × Nat) := {}
+  /--
+  The current function's in-out result fields (`InOutResult`), as offset and parameter, and the
+  value each return writes to them, by the struct returned: written to the parameter instead.
+  -/
+  inOutRet : Array (Nat × Param .impure) := #[]
+  /--
+  Element writes of `[unboxed_array]`s that write only the fields their struct changes
+  (`planElemFieldWrites`), each field as offset, value and type, and the structs they would have
+  written, which are not built.
+  -/
+  elemFieldWrites : Std.HashMap FVarId (Array (Nat × FVarId × Expr)) := {}
+  unbuiltCtors : FVarIdHashSet := {}
+  retFields : Std.HashMap (FVarId × Nat) FVarId := {}
+  /-- The current function's join points, and the code after the let being emitted. -/
+  fnJps : FVarIdMap (Code .impure) := {}
+  letCont : Option (Code .impure) := none
 
 structure State where
   buf : String := ""
@@ -161,6 +178,11 @@ structure State where
   value afterwards (`planRefCopies`).
   -/
   readOnlyParams : Std.HashMap Name (Array Bool) := {}
+  /--
+  In-out fields of call results the caller reads from the C variable it passed (`InOutResult`):
+  the result's variable and the field's offset, and that variable's name.
+  -/
+  inOutFields : Std.HashMap (FVarId × Nat) Name := {}
 
 abbrev EmitM := ReaderT Context StateRefT State CompilerM
 
@@ -495,24 +517,6 @@ def paramsWithoutErased (ps : Array (Param .impure)) :=
   ps.filter (!·.type.isErased)
 
 /-- Struct values over this many bytes are passed to and returned from Lean functions by pointer. -/
-def byRefMinSize : Nat := 16
-
-def isByRef (ty : Expr) : Bool :=
-  match ty.struct? with
-  | some (_, size) => size > byRefMinSize
-  | none => false
-
-/--
-Whether calls to `sig` pass struct parameters over `byRefMinSize` bytes as pointers, which the
-callee may write in place, and return such a result through a pointer `_ret` first: C would copy
-them in and out on every call. Only for Lean functions with parameters: C code calls extern and
-exported functions with their declared types, and the interpreter calls the boxed versions.
--/
-def usesRefABI (env : Environment) (sig : Signature .impure) : Bool :=
-  !sig.params.isEmpty && (getExternAttrData? env sig.name).isNone &&
-    (getExportNameFor? env sig.name).isNone &&
-    (isByRef sig.type || sig.params.any (isByRef ·.type))
-
 def emitFnDecls : EmitM Unit := do
   (← getOtherModuleDecls).forM fun sig => do
     match getExternNameFor (← getEnv) `c sig.name with
@@ -1082,6 +1086,79 @@ where
     | .cases c => c.alts.foldlM (init := acc) fun acc alt => go alt.getCode jps all acc
     | .return .. | .jmp .. | .unreach .. => return acc
 
+/-- The field writes `sset x _ offset v ty` right after `x`'s constructor in `k`, with their types. -/
+partial def fieldWritesTyped (x : FVarId) (k : Code .impure) (acc : Array (Nat × FVarId × Expr) := #[]) :
+    Array (Nat × FVarId × Expr) :=
+  match k with
+  | .sset y _ offset v ty k => if y == x then fieldWritesTyped x k (acc.push (offset, v, ty)) else acc
+  | _ => acc
+
+/--
+Whether `code` reaches the let of `target` by lets and field writes alone, none of them using
+`avoid` (other than as the struct a field write writes) or writing an array in place.
+-/
+partial def reachesStraight (target : FVarId) (avoid : Option FVarId) (code : Code .impure) :
+    EmitM Bool := do
+  match code with
+  | .let decl k =>
+    if decl.fvarId == target then return true
+    if let some y := avoid then
+      if (Code.let decl (.return decl.fvarId)).collectUsed.contains y then return false
+    if let .fap f args := decl.value then
+      if (unboxedArrayAccessArgs? f args).any (·.2.2.isSome) then return false
+      if let some sig ← getImpureSignature? f then
+        if usesRefABI (← getEnv) sig then return false
+    reachesStraight target avoid k
+  | .sset _ _ _ v _ k => if avoid == some v then return false else reachesStraight target avoid k
+  | _ => return false
+
+/--
+Element writes `a' := uarrSetS a n i v` of a struct `v` built just for them, field by field, some
+fields read from the element itself, `sproj (uarrGetS a i)`, with nothing written in between: as C's
+`a[i].f = x`, only the other fields are written, at their offsets in the array, and `v` is not
+built.
+-/
+partial def planElemFieldWrites (code : Code .impure) :
+    EmitM (Std.HashMap FVarId (Array (Nat × FVarId × Expr)) × FVarIdHashSet) := do
+  let conts := collectConts code
+  let mut plans := {}
+  let mut unbuilt := {}
+  for (x, _) in conts.toList do
+    let some setDecl ← findLetDecl? (pu := .impure) x | continue
+    let .fap f args := setDecl.value | continue
+    unless f == `Lean.Compiler.uarrSetS do continue
+    let some (.fvar a, .fvar i, some (.fvar v)) := unboxedArrayAccessArgs? f args | continue
+    let some vDecl ← findLetDecl? (pu := .impure) v | continue
+    unless vDecl.value matches .ctor .. do continue
+    if (← read).ctorInPlace.contains v then continue
+    let some vCont := conts.get? v | continue
+    let some setCont := conts.get? x | continue
+    -- `v` is used by its field writes and this element write only.
+    if setCont.collectUsed.contains v then continue
+    let fields := fieldWritesTyped v vCont
+    if fields.isEmpty then continue
+    unless ← reachesStraight x (some v) vCont do continue
+    let aName ← getBinderName a
+    let iName ← getBinderName i
+    let mut changed := #[]
+    for (off, val, ty) in fields do
+      let mut same := false
+      if let some valDecl ← findLetDecl? (pu := .impure) val then
+        if let .sproj _ off' e := valDecl.value then
+          if off' == off then
+            if let some eDecl ← findLetDecl? (pu := .impure) e then
+              if let .fap g gargs := eDecl.value then
+                if g == `Lean.Compiler.uarrGetS then
+                  if let some (.fvar a2, .fvar i2, none) := unboxedArrayAccessArgs? g gargs then
+                    if (← getBinderName a2) == aName && (← getBinderName i2) == iName then
+                      if let some eCont := conts.get? e then
+                        same ← reachesStraight x none eCont
+      unless same do changed := changed.push (off, val, ty)
+    if changed.size == fields.size then continue
+    plans := plans.insert x changed
+    unbuilt := unbuilt.insert v
+  return (plans, unbuilt)
+
 def declareVars (code : Code .impure) : EmitM Bool :=
   go code false
 where
@@ -1139,6 +1216,8 @@ where
       emitCApp3 "lean_ctor_set" targetId i arg; emitLn ";"
 
   emitCtor (info : CtorInfo) (args : Array (Arg .impure)) : EmitM Unit := do
+    -- Its changed fields are written into the array element instead (`planElemFieldWrites`).
+    if (← read).unbuiltCtors.contains decl.fvarId then return
     if decl.type.isStruct && (← read).ctorInPlace.contains decl.fvarId then
       -- Rebuilt in the struct it replaces (`planCtorInPlace`): its padding and kept fields are there.
       return
@@ -1184,6 +1263,12 @@ where
       emitCApp2 "lean_ctor_get_usize" fvarId i
 
   emitSproj (n : Nat) (offset : Nat) (fvarId : FVarId) : EmitM Unit := do
+    if let some s := (← get).inOutFields[(fvarId, offset)]? then
+      -- An in-out field, in the variable the call was passed (`emitRefCall`).
+      unless (← getBinderName decl.fvarId) == s do
+        emit "__builtin_memcpy(&"; emit decl.binderName; emit ", &"; emit s; emit ", sizeof("
+        emit decl.binderName; emitLn "));"
+      return
     let nm ← EmitToString.toEmitString decl.binderName
     -- A nested struct's C type is padded to its alignment: copy exactly its bytes.
     let size := match decl.type.struct? with
@@ -1233,6 +1318,14 @@ where
           unless (← read).inPlace.contains decl.fvarId do
             emit decl.binderName; emit " = "; emit s; emitLn ";"
           -- An in-place write's result names the array written (`planInPlaceWrites`).
+          if let some fields := (← read).elemFieldWrites[decl.fvarId]? then
+            for (off, val, ty) in fields do
+              let size ← match ty.struct? with
+                | some (_, ssize) => pure (toString ssize)
+                | none => pure s!"sizeof({← EmitToString.toEmitString val})"
+              emit "__builtin_memcpy("; emit decl.fvarId; emit ".data + "; emit i; emit " * sizeof("; emit v
+              emit ") + "; emit off; emit ", &"; emit val; emit ", "; emit size; emitLn ");"
+            return
           emit "__builtin_memcpy("; emit decl.fvarId; emit ".data + "; emit i; emit " * sizeof("; emit v
           emit "), &"; emit v; emit ", sizeof("; emit v; emitLn "));"
           return
@@ -1280,6 +1373,16 @@ where
 
   /-- A call passing large struct values by pointer (`usesRefABI`). -/
   emitRefCall (fn : Name) (sig : Signature .impure) (args : Array (Arg .impure)) : EmitM Unit := do
+    let inOut := (getInOutResult? (← getEnv) fn).map (·.fields) |>.getD #[]
+    -- The in-out parameters' arguments, by their index among the non-void ones.
+    let mut inOutArgs : Array (Nat × Nat × FVarId × Expr) := #[]
+    let mut idx := 0
+    for h : j in *...sig.params.size do
+      let p := sig.params[j]
+      if p.type.isVoid then continue
+      if let some (_, off) := inOut.find? (·.1 == j) then
+        if let .fvar x := args[j]! then inOutArgs := inOutArgs.push (idx, off, x, p.type)
+      idx := idx + 1
     let (ps, args) := sig.params.zip args |>.filter (fun (p, _) => !p.type.isVoid) |>.unzip
     let copies := (← read).refCopies
     emit "{ "
@@ -1302,7 +1405,36 @@ where
       | .erased => cargs := cargs.push "lean_box(0)"
     unless isByRef sig.type do
       emitLhs decl.binderName
-    emitCName fn; emit "("; emit (", ".intercalate cargs.toList); emitLn "); }"
+    emitCName fn; emit "("; emit (", ".intercalate cargs.toList); emit "); "
+    for (i, off, x, ty) in inOutArgs do
+      let size := (ty.struct?.map (·.2)).getD 0
+      if copies.contains (decl.fvarId, x) then
+        emit s!"__builtin_memcpy({← EmitToString.toEmitString decl.binderName}.data + {off}, &_c{i}, {size}); "
+      else
+        let s ← getBinderName x
+        if ← projectedAt decl.fvarId off s then
+          modify fun st => { st with inOutFields := st.inOutFields.insert (decl.fvarId, off) s }
+        else
+          emit s!"__builtin_memcpy({← EmitToString.toEmitString decl.binderName}.data + {off}, &{← EmitToString.toEmitString s}, {size}); "
+    emitLn "}"
+
+  /--
+  Whether the code after the call binding `x` uses `x` only to project its fields, at once, among
+  them the one at `off`, with no projection before it writing the C variable `s`: that field can be
+  read from `s`, where the callee left it.
+  -/
+  projectedAt (x : FVarId) (off : Nat) (s : Name) : EmitM Bool := do
+    let some k := (← read).letCont | return false
+    let mut code := k
+    let mut found := false
+    repeat
+      let .let d k' := code | break
+      let .sproj _ o y := d.value | break
+      unless y == x do break
+      if o == off then found := true
+      else if !found && (← getBinderName d.fvarId) == s then return false
+      code := k'
+    return found && !(usedFrom (← read).fnJps code).contains x
 
   emitPap (fn : Name) (args : Array (Arg .impure)) : EmitM Unit := do
     let some sig ← getImpureSignature? fn | unreachable!
@@ -1452,7 +1584,7 @@ partial def emitBasicBlock (code : Code .impure) : EmitM Unit := do
     if ← isTailCall code then
       emitTailCall decl
     else
-      emitLetDecl decl
+      withReader (fun ctx => { ctx with letCont := some k }) (emitLetDecl decl)
       emitBasicBlock k
   | .inc fvarId n check persistent k =>
     unless persistent do emitInc fvarId n check
@@ -1518,6 +1650,10 @@ where
 
   emitSset (fvarId : FVarId) (i : Nat) (offset : Nat) (y : FVarId) (ty : Expr) : EmitM Unit := do
     if (← read).sameFields.contains (fvarId, offset) then return
+    if (← read).unbuiltCtors.contains fvarId then return
+    -- An in-out field, which the return writes to its parameter instead.
+    if (← read).retFields.contains (fvarId, offset) &&
+        (← read).inOutRet.any (·.1 == offset) then return
     let nm ← EmitToString.toEmitString y
     let size := match ty.struct? with
       | some (_, ssize) => toString ssize
@@ -1569,6 +1705,12 @@ where
             emitCode k
 
   emitReturn (fvarId : FVarId) : EmitM Unit := do
+    for (off, p) in (← read).inOutRet do
+      if let some v := (← read).retFields[(fvarId, off)]? then
+        -- Usually the parameter's own variable, updated where it is.
+        unless (← getBinderName v) == p.binderName do
+          emit "__builtin_memcpy(&"; emit p.binderName; emit ", &"; emit v; emit ", sizeof("
+          emit p.binderName; emitLn "));"
     if (← read).retByRef then
       -- A caller may pass the argument's own storage as `_ret` (`planRefCopies`): the result is
       -- then there already, and copying it onto itself would cost as much as a large loop.
@@ -1699,8 +1841,25 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
               withReader (fun ctx => { ctx with coalesced }) (planCtorInPlace code)
             coalesced := ctorInPlace.fold (init := coalesced) (·.insert ·)
             let code ← syncBinderNames code
-            withReader (fun ctx => { ctx with refCopies, coalesced, ctorInPlace, sameFields }) do
-              let readOnly ← readOnlyParams decl.name ps code
+            let inOut := (getInOutResult? env decl.name).map (·.fields) |>.getD #[]
+            let inOutRet := inOut.map fun (j, off) => (off, decl.params[j]!)
+            let mut retFields := {}
+            if !inOut.isEmpty then
+              for (y, fields) in (returnSites decl.name code).getD #[] do
+                for (off, _, v) in fields do
+                  retFields := retFields.insert (y, off) v
+            let fnJps := collectJps code
+            let (elemFieldWrites, unbuiltCtors) ←
+              withReader (fun ctx => { ctx with ctorInPlace }) (planElemFieldWrites code)
+            let withPlans (x : EmitM Unit) : EmitM Unit :=
+              withReader (fun ctx => { ctx with refCopies, coalesced, ctorInPlace, sameFields }) <|
+                withReader (fun ctx => { ctx with inOutRet, retFields, fnJps }) <|
+                  withReader (fun ctx => { ctx with elemFieldWrites, unbuiltCtors }) x
+            withPlans do
+              let mut readOnly ← readOnlyParams decl.name ps code
+              -- A return writes an in-out field to its parameter.
+              for (j, _) in inOut do
+                readOnly := readOnly.set! j false
               modify fun s => { s with readOnlyParams := s.readOnlyParams.insert decl.name readOnly }
               emitCode code
     for p in refParams do

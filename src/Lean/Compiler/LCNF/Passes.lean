@@ -24,6 +24,7 @@ public import Lean.Compiler.LCNF.FlattenParams
 public import Lean.Compiler.LCNF.HoistInvariants
 public import Lean.Compiler.LCNF.FlattenResult
 public import Lean.Compiler.LCNF.UnboxedArrays
+public import Lean.Compiler.LCNF.InOutResult
 public import Lean.Compiler.LCNF.PushProj
 public import Lean.Compiler.LCNF.ResetReuse
 public import Lean.Compiler.LCNF.SimpCase
@@ -163,6 +164,7 @@ def builtinPassManager : PassManager := {
     detectSimpleGround,
     inferVisibility (phase := .impure),
     toposortPass,
+    inOutResult,
     saveImpure, -- End of impure phase
   ]
 }
