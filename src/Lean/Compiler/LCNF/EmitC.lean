@@ -149,6 +149,12 @@ structure State where
   varMangleCache : Std.HashMap Name String := {}
   funMangleCache : Std.HashMap Name String := {}
   funInitMangleCache : Std.HashMap Name String := {}
+  /--
+  For each function of this module emitted so far, which of its parameters it never writes: a
+  caller passes a value by pointer to such a parameter without copying it, even when it uses the
+  value afterwards (`planRefCopies`).
+  -/
+  readOnlyParams : Std.HashMap Name (Array Bool) := {}
 
 abbrev EmitM := ReaderT Context StateRefT State CompilerM
 
@@ -845,14 +851,15 @@ where
               usedNames := usedNames.insert (← getBinderName x)
             let mut passed : Std.HashSet Name := {}
             let mut target : Option FVarId := none
-            for p in sig.params, a in args do
+            let readOnly := (← getThe State).readOnlyParams.getD fn #[]
+            for p in sig.params, a in args, j in [0:sig.params.size] do
               if isByRef p.type then
                 if let .fvar x := a then
                   let name ← getBinderName x
-                  if usedNames.contains name || passed.contains name ||
-                      (← read).globalReads.contains x then
+                  let live := usedNames.contains name || (← read).globalReads.contains x
+                  if passed.contains name || (live && !readOnly[j]?.getD false) then
                     copies := copies.insert (decl.fvarId, x)
-                  else if target.isNone && isByRef sig.type && (← getType x) == decl.type then
+                  else if !live && target.isNone && isByRef sig.type && (← getType x) == decl.type then
                     target := some x
                   passed := passed.insert name
             if let some y := target then
@@ -862,6 +869,48 @@ where
     | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
     | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => go k jps acc
     | .cases c => c.alts.foldlM (init := acc) fun acc alt => go alt.getCode jps acc
+    | .return .. | .jmp .. | .unreach .. => return acc
+
+/--
+Which of the current function's parameters its code, as planned, never writes: no other variable
+shares its C variable (an in-place write, a coalesced join point parameter, a result written into
+it), its tail calls pass it back as it is, and it is passed by pointer only to parameters that are
+themselves read-only.
+-/
+partial def readOnlyParams (fn : Name) (ps : Array (Param .impure)) (code : Code .impure) :
+    EmitM (Array Bool) := do
+  let mut names : Std.HashMap Name Nat := {}
+  for x in (boundIn code).toList do
+    let n ← getBinderName x
+    names := names.insert n (names.getD n 0 + 1)
+  let written ← go code {}
+  ps.mapM fun p => do
+    return isByRef p.type && !names.contains p.binderName && !written.contains p.binderName
+where
+  go (code : Code .impure) (acc : Std.HashSet Name) : EmitM (Std.HashSet Name) := do
+    match code with
+    | .let decl k =>
+      let mut acc := acc
+      if let .fap f args := decl.value then
+        if let some sig ← getImpureSignature? f then
+          if f == fn && (k matches .return _) then
+            -- A tail call assigns each parameter its argument.
+            for q in ps, a in args do
+              if let .fvar x := a then
+                if (← getBinderName x) != q.binderName then acc := acc.insert q.binderName
+              else acc := acc.insert q.binderName
+          else if usesRefABI (← getEnv) sig then
+            let readOnly := (← getThe State).readOnlyParams.getD f #[]
+            for q in sig.params, a in args, j in [0:sig.params.size] do
+              if isByRef q.type && !readOnly[j]?.getD false then
+                if let .fvar x := a then
+                  unless (← read).refCopies.contains (decl.fvarId, x) do
+                    acc := acc.insert (← getBinderName x)
+      go k acc
+    | .jp decl k => go k (← go decl.value acc)
+    | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+    | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => go k acc
+    | .cases c => c.alts.foldlM (init := acc) fun acc alt => go alt.getCode acc
     | .return .. | .jmp .. | .unreach .. => return acc
 
 def declareVars (code : Code .impure) : EmitM Bool :=
@@ -1443,6 +1492,8 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
               coalesced := coalesced.insert x
             let code ← syncBinderNames code
             withReader (fun ctx => { ctx with refCopies, coalesced }) do
+              let readOnly ← readOnlyParams decl.name ps code
+              modify fun s => { s with readOnlyParams := s.readOnlyParams.insert decl.name readOnly }
               emitCode code
     for p in refParams do
       emit "#undef "; emit p.binderName; emitLn ""
