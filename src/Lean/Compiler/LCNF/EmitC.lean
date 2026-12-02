@@ -178,6 +178,8 @@ structure State where
   value afterwards (`planRefCopies`).
   -/
   readOnlyParams : Std.HashMap Name (Array Bool) := {}
+  /-- Loops inlined into their callers (`emitFns`). -/
+  inlineLoops : NameSet := {}
   /--
   Closed terms of `[unboxed_array]` type computed while compiling (`planConstTables`): `static const`
   data, read as C reads a constant table, which the C compiler can fold.
@@ -536,7 +538,7 @@ Constant tables up to this many bytes stay filled in when first read: Clang fold
 an element of a constant global into bit tests on the index, in a loop's function before inlining
 gives the loop its start, which then is no longer unrolled (a 16-byte table, 1.7x -> 2.2x of C).
 -/
-def constTableMinSize : Nat := 65
+def constTableMinSize : Nat := 33
 
 /--
 The closed terms of `[unboxed_array]` types this module computes, by their value: a table such
@@ -1817,6 +1819,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
     else
       -- make the symbol visible to the interpreter for native execution
       emit "LEAN_EXPORT "
+      if (← get).inlineLoops.contains decl.name then emit "__attribute__((always_inline)) "
 
     let refABI := usesRefABI env decl.toSignature
     let retRef := refABI && isByRef decl.type
@@ -1923,8 +1926,35 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       emit "static void "; emit initName; emit "_into(void* out) { *("; emit decl.type.toCType
       emit "*)out = "; emit initName; emitLn "(); }"
 
+/-- The functions `code` calls. -/
+partial def calledFns (code : Code .impure) (acc : NameSet := {}) : NameSet :=
+  match code with
+  | .let decl k =>
+    calledFns k (match decl.value with | .fap f _ => acc.insert f | _ => acc)
+  | .jp decl k => calledFns k (calledFns decl.value acc)
+  | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => calledFns k acc
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => calledFns alt.getCode acc
+  | .return .. | .jmp .. | .unreach .. => acc
+
 def emitFns : EmitM Unit := do
-  (← getLocalDecls).forM go
+  let decls ← getLocalDecls
+  let callees : NameMap NameSet := decls.foldl (init := {}) fun m d =>
+    match d.value with | .code c => m.insert d.name (calledFns c) | _ => m
+  let mut loops : NameSet := {}
+  for d in decls do
+    if let .code c := d.value then
+      if !(collectTailCalls d.name c).isEmpty then loops := loops.insert d.name
+  let mut inl : NameSet := {}
+  for d in decls do
+    if isBoxedName d.name then continue
+    for f in (callees.find? d.name).getD {} do
+      if f != d.name && loops.contains f then inl := inl.insert f
+  for f in inl.toList do
+    if ((callees.find? f).getD {}).toList.any fun g => g != f && ((callees.find? g).getD {}).contains f then
+      inl := inl.erase f
+  modify fun s => { s with inlineLoops := inl }
+  decls.forM go
 where
   go (decl : Decl .impure) : EmitM Unit := do
     let decl ← decl.internalize (uniqueIdents := true)
