@@ -1334,6 +1334,24 @@ static inline lean_object * lean_byte_array_uset(lean_obj_arg a, size_t i, uint8
     return r;
 }
 
+/* A 2, 4 or 8 byte scalar at element index `i` of a byte array (`ByteArray.ugetU32` ...). */
+#define LEAN_BYTE_ARRAY_SCALAR(SUFFIX, T)                                                   \
+static inline T lean_byte_array_uget_##SUFFIX(b_lean_obj_arg a, size_t i) {                \
+    T v;                                                                                    \
+    memcpy(&v, lean_sarray_cptr(a) + i * sizeof(T), sizeof(T));                             \
+    return v;                                                                               \
+}                                                                                           \
+static inline lean_obj_res lean_byte_array_uset_##SUFFIX(lean_obj_arg a, size_t i, T v) {   \
+    lean_obj_res r = lean_sarray_ensure_exclusive(a);                                       \
+    memcpy(lean_sarray_cptr(r) + i * sizeof(T), &v, sizeof(T));                             \
+    return r;                                                                               \
+}
+LEAN_BYTE_ARRAY_SCALAR(u16, uint16_t)
+LEAN_BYTE_ARRAY_SCALAR(u32, uint32_t)
+LEAN_BYTE_ARRAY_SCALAR(u64, uint64_t)
+LEAN_BYTE_ARRAY_SCALAR(f32, float)
+#undef LEAN_BYTE_ARRAY_SCALAR
+
 static inline lean_obj_res lean_byte_array_set(lean_obj_arg a, b_lean_obj_arg i, uint8_t b) {
     if (!lean_is_scalar(i)) {
         return a;
