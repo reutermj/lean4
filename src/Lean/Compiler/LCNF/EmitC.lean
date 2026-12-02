@@ -179,6 +179,11 @@ structure State where
   -/
   readOnlyParams : Std.HashMap Name (Array Bool) := {}
   /--
+  Closed terms of `[unboxed_array]` type computed while compiling (`planConstTables`): `static const`
+  data, read as C reads a constant table, which the C compiler can fold.
+  -/
+  constTables : Std.HashMap Name ByteArray := {}
+  /--
   In-out fields of call results the caller reads from the C variable it passed (`InOutResult`):
   the result's variable and the field's offset, and that variable's name.
   -/
@@ -517,6 +522,40 @@ def paramsWithoutErased (ps : Array (Param .impure)) :=
   ps.filter (!·.type.isErased)
 
 /-- Struct values over this many bytes are passed to and returned from Lean functions by pointer. -/
+unsafe def evalBytesUnsafe (env : Environment) (opts : Options) (n : Name) :
+    Except String ByteArray :=
+  env.evalConst ByteArray opts n (checkMeta := false)
+
+/-- The value of the closed term `n` of an `[unboxed_array]` type, run by the interpreter, which
+boxes it as a byte array of its bytes. -/
+@[implemented_by evalBytesUnsafe]
+opaque evalBytes (env : Environment) (opts : Options) (n : Name) : Except String ByteArray
+
+/--
+Constant tables up to this many bytes stay filled in when first read: Clang folds a comparison of
+an element of a constant global into bit tests on the index, in a loop's function before inlining
+gives the loop its start, which then is no longer unrolled (a 16-byte table, 1.7x -> 2.2x of C).
+-/
+def constTableMinSize : Nat := 65
+
+/--
+The closed terms of `[unboxed_array]` types this module computes, by their value: a table such
+as `double m[16]`, computed from constants, that C would fold into the code reading it, is
+otherwise filled in when first read, behind a check the C compiler cannot see through.
+-/
+def planConstTables : EmitM Unit := do
+  let env ← getEnv
+  let mut tables := {}
+  for d in ← getLocalDecls do
+    unless d.params.isEmpty && isClosedTermName env d.name do continue
+    let some (typeName, ssize) := d.type.struct? | continue
+    unless unboxedArrayAttr.hasTag env typeName && constTableMinSize ≤ ssize do continue
+    -- A closed term the interpreter cannot run, as one calling another module's code it has
+    -- neither the code nor the compiled function of, is computed when first read instead.
+    if let .ok bytes := evalBytes env (← getOptions) d.name then
+      if bytes.size == ssize then tables := tables.insert d.name bytes
+  modify fun s => { s with constTables := tables }
+
 def emitFnDecls : EmitM Unit := do
   (← getOtherModuleDecls).forM fun sig => do
     match getExternNameFor (← getEnv) `c sig.name with
@@ -543,6 +582,10 @@ where
       emitFnDeclStandard decl.toSignature isExternal
 
   emitFnDeclClosed (decl : Decl .impure) (cppBaseName : String) : EmitM Unit := do
+    if let some bytes := (← get).constTables[decl.name]? then
+      let elems := ", ".intercalate (bytes.toList.map toString)
+      emitLn s!"static const {decl.type.toCType} {cppBaseName} = \{\{{elems}}};"
+      return
     emitLn s!"static lean_once_cell_t {toOnceTokenName cppBaseName} = LEAN_ONCE_CELL_INITIALIZER;"
     emitLn s!"static {decl.type.toCType} {cppBaseName};"
     if decl.type.isStruct then
@@ -1294,7 +1337,9 @@ where
       let cnameRef := s!"&{cname}"
       let tokenRef := s!"&{toOnceTokenName cname}"
       let initName ← toCInitName f
-      if ty.isStruct then
+      if (← get).constTables.contains f then
+        emit cname
+      else if ty.isStruct then
         emit s!"(lean_struct_once({cnameRef}, {tokenRef}, {initName}_into), {cname})"
       else
         emitCApp3 ty.closedTermReadOpName cnameRef tokenRef initName
@@ -1398,6 +1443,9 @@ where
           if copies.contains (decl.fvarId, x) then
             emit p.type.toCType; emit s!" _c{i} = {name}; "
             cargs := cargs.push s!"&_c{i}"
+          else if (← read).globalReads.contains x then
+            -- A constant table may be `const`: the callee only reads it, or it would be copied.
+            cargs := cargs.push s!"({p.type.toCType}*)&{name}"
           else
             cargs := cargs.push s!"&{name}"
         else
@@ -1756,7 +1804,8 @@ end
 
 def emitDecl (decl : Decl .impure) : EmitM Unit := do
   let env ← getEnv
-  if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name then
+  if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name ||
+      (← get).constTables.contains decl.name then
     return ()
   match decl.value with
   | .extern .. => return ()
@@ -1814,7 +1863,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       for x in globalReads.toList do
         let some xDecl ← findLetDecl? (pu := .impure) x | continue
         let .fap fn _ := xDecl.value | continue
-        if initialized.contains fn then continue
+        if initialized.contains fn || (← get).constTables.contains fn then continue
         initialized := initialized.insert fn
         let cname ← toCName fn
         emitLn s!"lean_struct_once(&{cname}, &{toOnceTokenName cname}, {← toCInitName fn}_into);"
@@ -2103,6 +2152,7 @@ def emitStructTypedefs : EmitM Unit := do
 def main : EmitM Unit := do
   emitFileHeader
   emitStructTypedefs
+  planConstTables
   emitFnDecls
   emitFns
   if (← getEnv).header.isModule then
