@@ -110,13 +110,19 @@ def isAnyProducingType (type : Expr) : Bool :=
   | .forallE _ _ b _ => isAnyProducingType b
   | _ => false
 
-/-- The C size and alignment of a field of an `[unboxed_struct]`: a scalar, or another
-`[unboxed_struct]`, which is laid out inline. -/
+/-- The C size and alignment of a field of an `[unboxed_struct]`: a scalar, another
+`[unboxed_struct]`, which is laid out inline, or an object, a pointer the struct owns. -/
 def unboxedFieldLayout? (type : Expr) : Option (Nat × Nat) :=
   match type.struct?, type.cAlign? with
   | some (_, size), some align => some (size, align)
   | none, some align => some (align, align)
-  | _, _ => none
+  | _, _ => if type.isObj then some (8, 8) else none
+
+/-- The words of a field at `offset` that hold objects, as `struct`'s bit set: an object's own
+word, or the objects of an inline struct. -/
+def fieldObjs (type : Expr) (offset : Nat) : Nat :=
+  if type.isObj then 2 ^ (offset / 8)
+  else type.structObjs * 2 ^ (offset / 8)
 
 /--
 The number of fields of `Lean.Compiler.UnboxedTuple2` … `UnboxedTuple8`, tuples returned by value.
@@ -141,18 +147,20 @@ in order and at its alignment, the size, rounded to the largest alignment, and t
 `none` unless every field is a scalar or an unboxed value.
 -/
 public partial def unboxedTupleLayout (args : Array Expr) :
-    CoreM (Option (Array (Expr × Nat) × Nat × Nat)) := do
+    CoreM (Option (Array (Expr × Nat) × Nat × Nat × Nat)) := do
   let mut fields := #[]
   let mut offset := 0
   let mut align := 1
+  let mut objs := 0
   for arg in args do
     let type ← toImpureType arg
     let some (size, fieldAlign) := unboxedFieldLayout? type | return none
     offset := (offset + fieldAlign - 1) / fieldAlign * fieldAlign
     fields := fields.push (type, offset)
+    objs := objs ||| fieldObjs type offset
     offset := offset + size
     align := max align fieldAlign
-  return some (fields, (offset + align - 1) / align * align, align)
+  return some (fields, (offset + align - 1) / align * align, align, objs)
 
 public partial def toImpureType (type : Expr) : CoreM Expr := do
   match type with
@@ -175,8 +183,8 @@ public partial def toImpureType (type : Expr) : CoreM Expr := do
 where
   visitApp (declName : Name) (args : Array Lean.Expr) : CoreM Expr := do
     if (unboxedTupleArity? declName).isSome then
-      if let some (_, size, align) ← unboxedTupleLayout args then
-        return ImpureType.struct declName size align
+      if let some (_, size, align, objs) ← unboxedTupleLayout args then
+        return ImpureType.struct declName size align objs
       return ImpureType.object
     if let some info ← hasTrivialImpureStructure? declName then
       let ctorType ← getOtherDeclBaseType info.ctorName []
@@ -194,11 +202,12 @@ alignment. Fields are in declaration order, each at the next multiple of its ali
 size is a multiple of the largest alignment, so the struct's bytes are those of the C struct.
 -/
 def unboxedLayout (typeName : Name) (ctorInfo : ConstructorVal) :
-    CoreM (Array (Option (Expr × Nat)) × Nat × Nat) :=
+    CoreM (Array (Option (Expr × Nat)) × Nat × Nat × Nat) :=
   Meta.MetaM.run' <| Meta.forallTelescope ctorInfo.type fun params _ => do
     let mut fields := #[]
     let mut offset := 0
     let mut align := 1
+    let mut objs := 0
     for field in params[ctorInfo.numParams...*] do
       let fieldType ← field.fvarId!.getType
       let monoFieldType ← toMonoType (← toLCNFType fieldType)
@@ -208,13 +217,14 @@ def unboxedLayout (typeName : Name) (ctorInfo : ConstructorVal) :
       let type ← toImpureType monoFieldType
       let some (size, fieldAlign) := unboxedFieldLayout? type
         | throwError "`[unboxed_struct]` `{typeName}` has field of type `{fieldType}`; only \
-            `UInt8`, `UInt16`, `UInt32`, `UInt64`, `Float32`, `Float` and `[unboxed_struct]` \
-            fields are supported"
+            `UInt8`, `UInt16`, `UInt32`, `UInt64`, `Float32`, `Float`, `[unboxed_struct]` \
+            and object fields are supported"
       offset := (offset + fieldAlign - 1) / fieldAlign * fieldAlign
       fields := fields.push (some (type, offset))
+      objs := objs ||| fieldObjs type offset
       offset := offset + size
       align := max align fieldAlign
-    return (fields, (offset + align - 1) / align * align, align)
+    return (fields, (offset + align - 1) / align * align, align, objs)
 
 /-- An `[unboxed_array]`'s length, its element's size in bytes and IR type, and the element kind
 the runtime's conversions take: 0 to 3 for `UInt8` to `UInt64`, 4 for `Float32`, 5 for `Float`, 6
@@ -250,7 +260,9 @@ public def unboxedArrayInfo? (typeName : Name) : CoreM (Option UnboxedArrayInfo)
       | .const ``Float32 _ => some (4, 4)
       | .const ``Float _ => some (5, 8)
       | _ => match elemType.struct? with
-        | some (n, size) => if unboxedStructAttr.hasTag env n then some (6, size) else none
+        -- Elements are copied as bytes, so they cannot hold objects.
+        | some (n, size) =>
+          if unboxedStructAttr.hasTag env n && elemType.structObjs == 0 then some (6, size) else none
         | none => none
     let some (kind, elemSize) := kindSize?
       | throwError "`[unboxed_array]` `{typeName}`'s elements must be `UInt8` … `UInt64`, `Float32`, \
@@ -270,10 +282,10 @@ def unboxedStructType (inductiveVal : InductiveVal) : CoreM Expr := do
   if inductiveVal.isRec || inductiveVal.numIndices != 0 then
     throwError "`[unboxed_struct]` `{inductiveVal.name}` must be a non-recursive structure"
   let some (.ctorInfo ctorInfo) := (← getEnv).find? ctorName | unreachable!
-  let (fields, size, align) ← unboxedLayout inductiveVal.name ctorInfo
+  let (fields, size, align, objs) ← unboxedLayout inductiveVal.name ctorInfo
   if fields.all Option.isNone then
     throwError "`[unboxed_struct]` `{inductiveVal.name}` has no scalar fields"
-  return ImpureType.struct inductiveVal.name size align
+  return ImpureType.struct inductiveVal.name size align objs
 
 /--
 Computes the IR (impure) type of `name` from scratch by inspecting its constructors. For inductives

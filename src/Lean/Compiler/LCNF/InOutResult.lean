@@ -114,6 +114,8 @@ its type that every return writes, at the same offset, not taken by an earlier p
 -/
 def inOutFields (env : Environment) (decl : Decl .impure) : Array (Nat × Nat) := Id.run do
   unless usesRefABI env decl.toSignature && isByRef decl.type do return #[]
+  -- A field left in a parameter's storage would share the references in it.
+  if decl.type.structObjs != 0 || decl.params.any (·.type.structObjs != 0) then return #[]
   let .code code := decl.value | return #[]
   let some sites := returnSites decl.name code | return #[]
   if sites.isEmpty then return #[]

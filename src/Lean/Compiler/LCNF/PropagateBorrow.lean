@@ -105,7 +105,7 @@ where
 
   collectLetValue (z : FVarId) (v : LetValue .impure) : InferM Unit := do
     match v with
-    | .oproj _ parent _ =>
+    | .oproj _ parent _ | .sproj _ _ parent _ =>
       let parentVal ← getOwnedness parent
       join z parentVal
     -- Keep in sync with ExplicitRC, InferBorrow
@@ -130,7 +130,7 @@ where
     | .ctor i _ =>
       let value := if i.isScalar then .borrow else .own
       join z value
-    | .fvar .. | .pap .. | .sproj .. | .uproj .. | .erased .. | .lit .. =>
+    | .fvar .. | .pap .. | .uproj .. | .erased .. | .lit .. =>
       join z .own
     | _ => unreachable!
 

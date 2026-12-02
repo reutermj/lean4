@@ -198,6 +198,9 @@ def Context.addDerivedLetDecl (ctx : Context) (decl : LetDecl .impure) : Context
   match decl.value with
   | .oproj _ parent =>
     ctx.addDerivedLetValue #[parent] decl
+  -- An object a `struct` holds is borrowed from it, as from a constructor object.
+  | .sproj _ _ parent =>
+    ctx.addDerivedLetValue #[parent] decl
   -- Keep in sync with PropagateBorrow, InferBorrow
   | .fap ``Array.getInternal args =>
     if let .fvar parent := args[1]! then ctx.addDerivedLetValue #[parent] decl else ctx
@@ -549,7 +552,13 @@ def LetDecl.explicitRc (code : Code .impure) (decl : LetDecl .impure) (k : Code 
       let k ← addDecIfNeeded fvarId k
       let k ← if ← isBorrowed decl.fvarId then pure k else addInc decl.fvarId k
       pure <| code.updateLet! decl k
-    | .uproj (var := fvarId) .. | .sproj (var := fvarId) .. | .unbox (fvarId := fvarId) .. =>
+    | .sproj (var := fvarId) .. =>
+      -- An object read from a `struct` is the struct's, as `oproj`'s is the constructor's.
+      let k ← addDecIfNeeded fvarId k
+      let k ← if !decl.type.isPossibleRef || (← isBorrowed decl.fvarId) then pure k
+        else addInc decl.fvarId k
+      pure <| code.updateLet! decl k
+    | .uproj (var := fvarId) .. | .unbox (fvarId := fvarId) .. =>
       let k ← addDecIfNeeded fvarId k
       pure <| code.updateLet! decl k
     | .fap f args =>
@@ -644,11 +653,20 @@ partial def Code.explicitRc (code : Code .impure) : RcM (Code .impure) := do
       addInc fvarId code
     else
       return code
-  | .uset (fvarId := fvarId) (k := k) .. | .sset (fvarId := fvarId) (k := k) .. =>
+  | .uset (fvarId := fvarId) (k := k) .. =>
     let k ← k.explicitRc
     -- We don't need to insert `fvarId` since we only need to track live variables that are references at runtime
     useVar fvarId
     return code.updateCont! k
+  | .sset (fvarId := fvarId) (y := y) (k := k) .. =>
+    let k ← k.explicitRc
+    let code := code.updateCont! k
+    -- An object stored into a `struct` is the struct's, as a constructor argument is.
+    let code ← if (← getVarInfo y).isPossibleRef then addIncBeforeConsumeAll #[.fvar y] code
+      else pure code
+    useVar fvarId
+    useVar y
+    return code
   | .unreach .. =>
     setRetLiveVars
     return code

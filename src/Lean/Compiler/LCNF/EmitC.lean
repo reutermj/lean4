@@ -840,6 +840,16 @@ partial def syncBinderNames (code : Code .impure) : EmitM (Code .impure) := do
   | .oset fvarId i y k info => return .oset fvarId i y (← syncBinderNames k) info
   | .fun .. | .return .. | .jmp .. | .unreach .. => return code
 
+/-- The types of the variables `code` binds. -/
+partial def collectLetTypes (code : Code .impure) (acc : Array Expr := #[]) : Array Expr :=
+  match code with
+  | .let decl k => collectLetTypes k (acc.push decl.type)
+  | .jp decl k => collectLetTypes k (collectLetTypes decl.value (acc ++ decl.params.map (·.type)))
+  | .cases c => c.alts.foldl (init := acc) fun acc alt => collectLetTypes alt.getCode acc
+  | .del (k := k) .. | .dec (k := k) .. | .inc (k := k) .. | .setTag (k := k) ..
+  | .sset (k := k) .. | .uset (k := k) .. | .oset (k := k) .. | .fun _ k _ => collectLetTypes k acc
+  | .return .. | .jmp .. | .unreach .. => acc
+
 /--
 The element writes `x := uarrSet* s n i v` on an `[unboxed_array]` value `s` that nothing reads
 afterwards, neither the code after it nor a join point it may jump to: they are done on `s`
@@ -1631,10 +1641,17 @@ where
         emit "__builtin_memcpy(lean_sarray_cptr("; emit decl.binderName; emit "), "; emit fvarId
         emitLn s!".data, {ssize});"
         return
-      -- The boxed form is the constructor object the structure would otherwise be.
-      withEmitAssignment do emitCApp3 "lean_alloc_ctor" 0 0 ssize
+      -- The boxed form is a constructor object with the struct's objects in its object fields,
+      -- which the runtime counts and frees, and the struct's bytes in its scalar area. The struct
+      -- keeps its own references: boxing copies them.
+      let offs := ty.structObjOffsets
+      withEmitAssignment do emitCApp3 "lean_alloc_ctor" 0 offs.size ssize
       emit "__builtin_memcpy(lean_ctor_scalar_cptr("; emit decl.binderName; emit "), "; emit fvarId
       emitLn s!".data, {ssize});"
+      let x ← EmitToString.toEmitString fvarId
+      let dst ← EmitToString.toEmitString decl.binderName
+      for (off, i) in offs.zipIdx do
+        emitLn s!"\{ lean_object* _o = *(lean_object**)({x}.data + {off}); lean_inc(_o); lean_ctor_set({dst}, {i}, _o); }"
     else
       withEmitAssignment do
         emitCApp1 ty.boxOpName fvarId
@@ -1647,6 +1664,11 @@ where
         return
       emit "__builtin_memcpy("; emit decl.binderName; emit ".data, lean_ctor_scalar_cptr("; emit fvarId
       emitLn s!"), {ssize});"
+      -- The objects are the box's object fields; the struct takes references of its own.
+      let y ← EmitToString.toEmitString fvarId
+      let dst ← EmitToString.toEmitString decl.binderName
+      for (off, i) in decl.type.structObjOffsets.zipIdx do
+        emitLn s!"\{ lean_object* _o = lean_ctor_get({y}, {i}); lean_inc(_o); *(lean_object**)({dst}.data + {off}) = _o; }"
     else
       withEmitAssignment do
         emitCApp1 decl.type.unboxOpName fvarId
@@ -1780,6 +1802,13 @@ partial def emitBasicBlock (code : Code .impure) : EmitM Unit := do
   | .unreach .. => emitUnreach
 where
   emitInc (fvarId : FVarId) (n : Nat) (check : Bool) : EmitM Unit := do
+    -- A `struct` holding objects: each of them.
+    let ty ← getType fvarId
+    if ty.structObjs != 0 then
+      let x ← EmitToString.toEmitString fvarId
+      for off in ty.structObjOffsets do
+        emitLn s!"lean_inc_n(*(lean_object**)({x}.data + {off}), {n});"
+      return
     if n == 1 then
       let incFn := if check then "lean_inc" else "lean_inc_ref"
       emitCApp1 incFn fvarId
@@ -1791,6 +1820,12 @@ where
   emitDec (fvarId : FVarId) (n : Nat) (check : Bool) (objs? : Option Nat) : EmitM Unit := do
     -- Anything else is unsupported at the moment
     assert! n == 1
+    let ty ← getType fvarId
+    if ty.structObjs != 0 then
+      let x ← EmitToString.toEmitString fvarId
+      for off in ty.structObjOffsets do
+        emitLn s!"lean_dec(*(lean_object**)({x}.data + {off}));"
+      return
     match objs? with
     | some objs =>
       emitCApp2 "lean_dec_ref_known" fvarId objs
@@ -1998,23 +2033,29 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       emitLn "_start:"
       withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps, retByRef := retRef }) do
         withReader (fun ctx => { ctx with globalReads }) do
-          let (inPlace, coalesced) ← planInPlaceWrites code
+          -- The plans below share and reuse structs' storage, which for a struct holding objects
+          -- would copy or overwrite references the reference counting does not know of.
+          let holdsObjects := ps.any (·.type.structObjs != 0) || decl.type.structObjs != 0 ||
+            (collectLetTypes code).any (·.structObjs != 0)
+          let (inPlace, coalesced) ← if holdsObjects then pure ({}, {}) else planInPlaceWrites code
           withReader (fun ctx => { ctx with inPlace, coalesced }) do
             let code ← syncBinderNames code
             let (refCopies, into) ← planRefCopies code
+            let into := if holdsObjects then #[] else into
             let mut coalesced := coalesced
             for (x, y) in into do
               -- The element writes done on `x` in place (`planInPlaceWrites`) took its name.
               renameSharing code x (← getBinderName y)
               coalesced := coalesced.insert x
-            if retRef && !ps.any (·.type == decl.type) then
+            if retRef && !holdsObjects && !ps.any (·.type == decl.type) then
               for x in planReturnInPlace decl.type code do
                 renameBinder x retValueName
                 coalesced := coalesced.insert x
-            let tails ← withReader (fun ctx => { ctx with coalesced }) (planTailParams code)
+            let tails ← if holdsObjects then pure {} else
+              withReader (fun ctx => { ctx with coalesced }) (planTailParams code)
             coalesced := tails.fold (init := coalesced) (·.insert ·)
             let code ← syncBinderNames code
-            let (ctorInPlace, sameFields, fieldAliases) ←
+            let (ctorInPlace, sameFields, fieldAliases) ← if holdsObjects then pure ({}, {}, {}) else
               withReader (fun ctx => { ctx with coalesced }) (planCtorInPlace code)
             coalesced := ctorInPlace.fold (init := coalesced) (·.insert ·)
             let code ← syncBinderNames code
@@ -2026,7 +2067,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
                 for (off, _, v) in fields do
                   retFields := retFields.insert (y, off) v
             let fnJps := collectJps code
-            let (elemFieldWrites, unbuiltCtors) ←
+            let (elemFieldWrites, unbuiltCtors) ← if holdsObjects then pure ({}, {}) else
               withReader (fun ctx => { ctx with ctorInPlace }) (planElemFieldWrites code)
             let withPlans (x : EmitM Unit) : EmitM Unit :=
               withReader (fun ctx => { ctx with refCopies, coalesced, ctorInPlace, sameFields }) <|

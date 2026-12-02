@@ -97,6 +97,26 @@ def lowerProj (base : FVarId) (spills : Array (LetDecl .impure)) (ctorInfo : Cto
   | .erased => ⟨.erased, ImpureType.erased⟩
   | .void => ⟨.erased, ImpureType.void⟩
 
+/--
+A member of the struct `typeName` read from `base`. When `base` holds the struct boxed, as a
+constructor's field bound by a `cases` does, and the struct holds objects, its objects are the
+box's object fields and its other members are in the scalar area after them.
+-/
+def boxedStructProj (typeName : Name) (base : FVarId) (r : LetValue .impure × Expr) :
+    ToImpureM (LetValue .impure × Expr) := do
+  let (result, type) := r
+  let .sproj _ offset _ := result | return r
+  let structTy ← nameToImpureType typeName
+  let objs := structTy.structObjs
+  if objs == 0 then return r
+  let lctx : LCtx := (← (get : CompilerM _)).lctx
+  let some baseTy := (lctx.letDeclsImpure[base]?).map (·.type) <|> (lctx.paramsImpure[base]?).map (·.type)
+    | return r
+  if baseTy.isStruct then return r
+  let slot := (List.range (offset / 8)).countP fun w => (objs >>> w) % 2 == 1
+  if type.isObj then return (.oproj slot base, type)
+  return (.sproj (Lean.Expr.structObjOffsets structTy).size offset base, type)
+
 def Arg.toImpure (arg : Arg .pure) : ToImpureM (Arg .impure) := do
   let arg ← normArg arg
   match arg with
@@ -189,7 +209,7 @@ partial def lowerLet (decl : LetDecl .pure) (k : Code .pure) : ToImpureM (Code .
           | panic! "projection of non-structure type"
         let ⟨ctorInfo, fields⟩ ← getCtorLayout ctorName
         let spills ← lowerSpillObjs fvarId fields[i]!.spillDepth
-        let ⟨result, type⟩ := lowerProj fvarId spills ctorInfo fields[i]!
+        let ⟨result, type⟩ ← boxedStructProj typeName fvarId (lowerProj fvarId spills ctorInfo fields[i]!)
         match result with
         | .erased => continueErased decl.fvarId
         | _ => return attachLetDecls spills (← continueLet ⟨decl.fvarId, decl.binderName, type, result⟩)
@@ -398,7 +418,7 @@ partial def Code.toImpure (c : Code .pure) : ToImpureM (Code .impure) := do
         let rec loop (i : Nat) : ToImpureM (Code .impure) := do
           match ps[i]?, fields[i]? with
           | some param, some field =>
-            let ⟨result, type⟩ := lowerProj discr #[] ctorInfo field
+            let ⟨result, type⟩ ← boxedStructProj c.typeName discr (lowerProj discr #[] ctorInfo field)
             match result with
             | .erased =>
               addSubst param.fvarId .erased

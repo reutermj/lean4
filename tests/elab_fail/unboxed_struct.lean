@@ -1,3 +1,4 @@
+/-- Object fields are allowed: the struct holds a reference to each (`unboxed_struct_objs`). -/
 @[unboxed_struct] structure HasObject where
   a : UInt64
   n : Nat

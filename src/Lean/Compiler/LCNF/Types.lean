@@ -447,22 +447,44 @@ to be passed around etc. at this point in the pipeline.
 def void : Expr := .const ``lcVoid []
 
 /--
-`struct T n a` is a value of the `@[unboxed_struct]` structure `T`, laid out as C lays out the
-corresponding struct: `n` bytes, aligned to `a`. It is passed and stored by value like a scalar,
-and boxed into an ordinary constructor object of `T` whose scalar area holds the same bytes.
+`struct T n a objs` is a value of the `@[unboxed_struct]` structure `T`, laid out as C lays out the
+corresponding struct: `n` bytes, aligned to `a`. It is passed and stored by value like a scalar.
+Bit `i` of `objs` is set when the 8 bytes at offset `8 * i` hold an object, which the struct owns: copying
+the struct increments it, and dropping the struct decrements it. Boxed, it is a constructor object
+of `T` with those objects in its object fields, in order, and the struct's bytes in its scalar area.
+A struct without objects omits `objs`.
 -/
-def struct (typeName : Name) (ssize align : Nat) : Expr :=
-  mkApp3 (.const `lcStruct []) (.const typeName []) (.lit (.natVal ssize)) (.lit (.natVal align))
+def struct (typeName : Name) (ssize align : Nat) (objs : Nat := 0) : Expr :=
+  let ty := mkApp3 (.const `lcStruct []) (.const typeName []) (.lit (.natVal ssize)) (.lit (.natVal align))
+  if objs == 0 then ty else mkApp ty (.lit (.natVal objs))
 
 /-- The structure and scalar size of a `struct` type. -/
 def Lean.Expr.struct? : Expr → Option (Name × Nat)
   | .app (.app (.app (.const `lcStruct _) (.const typeName _)) (.lit (.natVal ssize))) _ =>
     some (typeName, ssize)
+  | .app (.app (.app (.app (.const `lcStruct _) (.const typeName _)) (.lit (.natVal ssize))) _) _ =>
+    some (typeName, ssize)
   | _ => none
+
+/-- The words of a `struct` type that hold objects (`struct`), as a bit set; `0` for any other type. -/
+def Lean.Expr.structObjs : Expr → Nat
+  | .app (.app (.app (.app (.const `lcStruct _) _) _) _) (.lit (.natVal objs)) => objs
+  | _ => 0
+
+/-- The offsets, in bytes, of the objects in the words of the bit set `objs`, from word `i`. -/
+def objOffsetsFrom (objs i : Nat) (acc : Array Nat) : Array Nat :=
+  if h : objs = 0 then acc
+  else objOffsetsFrom (objs / 2) (i + 1) (if objs % 2 == 1 then acc.push (8 * i) else acc)
+decreasing_by exact Nat.div_lt_self (Nat.pos_of_ne_zero h) (by decide)
+
+/-- The offsets, in bytes, of the objects a `struct` type holds. -/
+def Lean.Expr.structObjOffsets (ty : Expr) : Array Nat :=
+  objOffsetsFrom (Lean.Expr.structObjs ty) 0 #[]
 
 /-- The C alignment of a `struct` type, or of a scalar, in bytes. -/
 def Lean.Expr.cAlign? : Expr → Option Nat
   | .app (.app (.app (.const `lcStruct _) _) _) (.lit (.natVal align)) => some align
+  | .app (.app (.app (.app (.const `lcStruct _) _) _) (.lit (.natVal align))) _ => some align
   | ImpureType.uint8 => some 1
   | ImpureType.uint16 => some 2
   | ImpureType.uint32 | ImpureType.float32 => some 4
@@ -471,6 +493,7 @@ def Lean.Expr.cAlign? : Expr → Option Nat
 
 def Lean.Expr.isStruct : Expr → Bool
   | .app (.app (.app (.const `lcStruct _) _) _) _ => true
+  | .app (.app (.app (.app (.const `lcStruct _) _) _) _) _ => true
   | _ => false
 
 /--
@@ -478,6 +501,7 @@ Whether the type is a scalar as opposed to a pointer (or a value disguised as a 
 -/
 def Lean.Expr.isScalar : Expr → Bool
   | .app (.app (.app (.const `lcStruct _) _) _) _ => true
+  | .app (.app (.app (.app (.const `lcStruct _) _) _) _) _ => true
   | ImpureType.float    => true
   | ImpureType.float32  => true
   | ImpureType.uint8    => true
@@ -498,11 +522,12 @@ def Lean.Expr.isObj : Expr → Bool
   | _       => false
 
 /--
-Whether the type might be an actual pointer (crucially this excludes `tagged`).
+Whether the type might be an actual pointer (crucially this excludes `tagged`), or holds one: a
+`struct` holding objects is reference counted through them.
 -/
 def Lean.Expr.isPossibleRef : Expr → Bool
   | ImpureType.object | ImpureType.tobject => true
-  | _ => false
+  | ty => Lean.Expr.structObjs ty != 0
 
 /--
 Whether the type is a pointer for sure.
@@ -518,6 +543,7 @@ def Lean.Expr.boxed : Expr → Expr
   | ImpureType.object | ImpureType.float | ImpureType.float32 | ImpureType.uint64 =>
     ImpureType.object
   | .app (.app (.app (.const `lcStruct _) _) _) _ => ImpureType.object
+  | .app (.app (.app (.app (.const `lcStruct _) _) _) _) _ => ImpureType.object
   | ImpureType.void | ImpureType.tagged | ImpureType.uint8 | ImpureType.uint16 => ImpureType.tagged
   | _ => ImpureType.tobject
 

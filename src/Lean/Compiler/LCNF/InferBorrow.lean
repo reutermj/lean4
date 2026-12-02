@@ -339,7 +339,8 @@ where
     for h : i in 0...args.size do
       let arg := args[i]
       let p := ps[i]!
-      unless p.borrow || p.type.isScalar do ownArg reason arg
+      -- A `struct` holding objects is owned as an object is.
+      unless p.borrow || (p.type.isScalar && !p.type.isPossibleRef) do ownArg reason arg
 
   /-- For each args[i], if args[i] is owned, then mark ps[i] as owned.
      We use this action to preserve tail calls. That is, if we have
@@ -375,7 +376,7 @@ where
     match v with
     | .reset _ x => ownFVar z (.resetReuse z); ownFVar x (.resetReuse z)
     | .reuse x _ _ args => ownFVar z (.resetReuse z); ownFVar x (.resetReuse z); ownArgsIfParam z args
-    | .oproj _ x _ =>
+    | .oproj _ x _ | .sproj _ _ x _ =>
       if ← isOwned x then ownFVar z (.forwardProjectionProp z)
       if ← isOwned z then ownFVar x (.backwardProjectionProp z)
     -- Keep in sync with ExplicitRC, PropagateBorrow

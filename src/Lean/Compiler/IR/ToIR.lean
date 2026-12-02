@@ -24,6 +24,9 @@ namespace ToIR
 
 structure BuilderState where
   vars : Std.HashMap FVarId Arg := {}
+  /-- The types of the variables holding `struct`s with objects, whose objects are object fields
+  (`objSlot`). -/
+  structTypes : Std.HashMap FVarId Lean.Expr := {}
   joinPoints : Std.HashMap FVarId JoinPointId := {}
   nextVarId : Nat := 1
   nextJpId : Nat := 1
@@ -54,15 +57,47 @@ def bindJoinPoint (fvarId : FVarId) : M JoinPointId := do
 def freshVar : M VarId := do
   modifyGet fun s => ⟨{ idx := s.nextVarId }, { s with nextVarId := s.nextVarId + 1 }⟩
 
-/-- Copies `n` scalar bytes from offset `srcOff` of object `src` to offset `dstOff` of `dst`. -/
-def copyBytes (dst src : VarId) (srcOff dstOff n : Nat) (k : FnBody) : M FnBody := do
+/-- The object field of a boxed `struct` with the bit set `objs` that holds its object at byte
+`offset`: the objects are its object fields, in order. -/
+def objSlot (objs offset : Nat) : Nat :=
+  (List.range (offset / 8)).countP fun w => (objs >>> w) % 2 == 1
+
+def noteStructType (fvarId : FVarId) (type : Lean.Expr) : M Unit := do
+  if type.structObjs != 0 then
+    modify fun s => { s with structTypes := s.structTypes.insert fvarId type }
+
+/-- The bit set of objects of the `struct` variable `fvarId`, `0` for any other. -/
+def structObjsOf (fvarId : FVarId) : M Nat :=
+  return ((← get).structTypes.get? fvarId).map (·.structObjs) |>.getD 0
+
+/--
+Copies the objects of a `struct` with the bit set `srcObjs`, from offset `srcOff` of `src`, to
+offset `dstOff` of `dst` (`dstObjs`), each with a reference of its own.
+-/
+def copyObjs (dst src : VarId) (srcObjs dstObjs : Nat) (srcOff dstOff : Nat) (objs : Nat)
+    (k : FnBody) : M FnBody := do
+  let mut body := k
+  for off in (objOffsetsFrom objs 0 #[]).reverse do
+    let t ← freshVar
+    body := .vdecl t .object (.proj (objSlot srcObjs (srcOff + off)) src)
+      (.inc t 1 true false (.set dst (objSlot dstObjs (dstOff + off)) (.var t) body))
+  return body
+
+/-- The number of object fields of a boxed `struct` with the bit set `objs`, which its scalar
+reads and writes skip. -/
+def numObjsOf (objs : Nat) : Nat := (objOffsetsFrom objs 0 #[]).size
+
+/-- Copies `n` scalar bytes from offset `srcOff` of object `src` to offset `dstOff` of `dst`,
+whose scalar areas follow `srcN` and `dstN` object fields. -/
+def copyBytes (dst src : VarId) (srcOff dstOff n : Nat) (k : FnBody) (srcN dstN : Nat := 0) :
+    M FnBody := do
   let words := n / 8
   let chunks := (List.range words).map (fun i => (8 * i, IRType.uint64)) ++
     (List.range (n % 8)).map (fun i => (8 * words + i, IRType.uint8))
   let mut body := k
   for (off, ty) in chunks.reverse do
     let t ← freshVar
-    body := .vdecl t ty (.sproj 0 (srcOff + off) src) (.sset dst 0 (dstOff + off) t ty body)
+    body := .vdecl t ty (.sproj srcN (srcOff + off) src) (.sset dst dstN (dstOff + off) t ty body)
   return body
 
 /--
@@ -70,9 +105,12 @@ A new object holding the `ssize` bytes of an `[unboxed_struct]` at offset `srcOf
 interpreter represents struct values as objects without reference counts, so boxing, unboxing and
 projecting a nested struct copy rather than share.
 -/
-def copyStruct (dst src : VarId) (typeName : Name) (ssize : Nat) (k : FnBody) (srcOff := 0) :
-    M FnBody := do
-  return .vdecl dst .object (.ctor ⟨typeName, 0, 0, 0, ssize⟩ #[]) (← copyBytes dst src srcOff 0 ssize k)
+def copyStruct (dst src : VarId) (typeName : Name) (ssize : Nat) (k : FnBody) (srcOff := 0)
+    (objs := 0) (srcObjs := objs) : M FnBody := do
+  let numObjs := (objOffsetsFrom objs 0 #[]).size
+  return .vdecl dst .object (.ctor ⟨typeName, 0, numObjs, 0, ssize⟩ #[])
+    (← copyBytes dst src srcOff 0 ssize (← copyObjs dst src srcObjs objs srcOff 0 objs k)
+      (numObjsOf srcObjs) numObjs)
 
 /-- A copy of an `[unboxed_array]`'s `ssize` bytes, a byte array object (`uarrCopy`). -/
 def copyUnboxedArray (dst src : VarId) (ssize : Nat) (k : FnBody) : M FnBody := do
@@ -81,9 +119,10 @@ def copyUnboxedArray (dst src : VarId) (ssize : Nat) (k : FnBody) : M FnBody := 
     (.vdecl dst .object (.fap `Lean.Compiler.uarrCopy #[.erased, .var src, .var n]) k)
 
 /-- A copy of a struct value's bytes, as `copyStruct` or, for an `[unboxed_array]`, `copyUnboxedArray`. -/
-def copyValue (dst src : VarId) (typeName : Name) (ssize : Nat) (k : FnBody) : M FnBody := do
+def copyValue (dst src : VarId) (typeName : Name) (ssize : Nat) (k : FnBody) (objs := 0) :
+    M FnBody := do
   if Lean.Compiler.LCNF.unboxedArrayAttr.hasTag (← Lean.getEnv) typeName then copyUnboxedArray dst src ssize k
-  else copyStruct dst src typeName ssize k
+  else copyStruct dst src typeName ssize k (objs := objs)
 
 def isUnboxedArray (typeName : Name) : M Bool :=
   return Lean.Compiler.LCNF.unboxedArrayAttr.hasTag (← Lean.getEnv) typeName
@@ -97,16 +136,21 @@ def usizeLit (v : Nat) (k : VarId → M FnBody) : M FnBody := do
 Copies the `ssize` bytes of the struct value `y` to offset `offset` of `dst`. An `[unboxed_array]`
 is a byte array object rather than a constructor object's scalars, so `uarrWriteScalars` copies it.
 -/
-def setStructField (dst y : VarId) (typeName : Name) (offset ssize : Nat) (k : FnBody) : M FnBody := do
-  unless ← isUnboxedArray typeName do return ← copyBytes dst y 0 offset ssize k
+def setStructField (dst y : VarId) (typeName : Name) (offset ssize : Nat) (k : FnBody)
+    (dstObjs yObjs : Nat := 0) : M FnBody := do
+  unless ← isUnboxedArray typeName do
+    return ← copyBytes dst y 0 offset ssize (← copyObjs dst y yObjs dstObjs 0 offset yObjs k)
+      (numObjsOf yObjs) (numObjsOf dstObjs)
   let u ← freshVar
   usizeLit offset fun off => usizeLit ssize fun n =>
     return .vdecl u .object
       (.fap `Lean.Compiler.uarrWriteScalars #[.erased, .erased, .var dst, .var off, .var y, .var n]) k
 
 /-- A copy of the struct value at offset `offset` of `src`, as `copyStruct` or `uarrOfScalars`. -/
-def projStructField (dst src : VarId) (typeName : Name) (offset ssize : Nat) (k : FnBody) : M FnBody := do
-  unless ← isUnboxedArray typeName do return ← copyStruct dst src typeName ssize k (srcOff := offset)
+def projStructField (dst src : VarId) (typeName : Name) (offset ssize : Nat) (k : FnBody)
+    (objs srcObjs : Nat := 0) : M FnBody := do
+  unless ← isUnboxedArray typeName do
+    return ← copyStruct dst src typeName ssize k (srcOff := offset) (objs := objs) (srcObjs := srcObjs)
   usizeLit offset fun off => usizeLit ssize fun n =>
     return .vdecl dst .object
       (.fap `Lean.Compiler.uarrOfScalars #[.erased, .erased, .var src, .var off, .var n]) k
@@ -135,6 +179,7 @@ def lowerArg (a : LCNF.Arg .impure) : M Arg := do
   | .erased => return .erased
 
 def lowerParam (p : LCNF.Param .impure) : M Param := do
+  noteStructType p.fvarId p.type
   let x ← bindVar p.fvarId
   let ty := toIRType p.type
   return { x, borrow := p.borrow && !ty.isScalar, ty }
@@ -170,10 +215,16 @@ partial def lowerCode (c : LCNF.Code .impure) : M FnBody := do
     let .var fvarId ← getFVarValue fvarId | unreachable!
     return .set fvarId i y (← lowerCode k)
   | .sset fvarId i offset y type k _ =>
+    let fvarIdL := fvarId
     let .var y ← getFVarValue y | unreachable!
     let .var fvarId ← getFVarValue fvarId | unreachable!
+    let dstObjs ← structObjsOf fvarIdL
     if let some (typeName, ssize) := type.struct? then
-      return ← setStructField fvarId y typeName offset ssize (← lowerCode k)
+      return ← setStructField fvarId y typeName offset ssize (← lowerCode k) dstObjs type.structObjs
+    -- An object of a `struct` is an object field of its boxed form.
+    if dstObjs != 0 && type.isObj then
+      return .set fvarId (objSlot dstObjs offset) (.var y) (← lowerCode k)
+    let i := if dstObjs != 0 then numObjsOf dstObjs else i
     return .sset fvarId i offset y (toIRType type) (← lowerCode k)
   | .uset fvarId i y k _ =>
     let .var y ← getFVarValue y | unreachable!
@@ -194,6 +245,7 @@ partial def lowerCode (c : LCNF.Code .impure) : M FnBody := do
   | .fun .. => panic! "all local functions should be λ-lifted"
 
 partial def lowerLet (decl : LCNF.LetDecl .impure) (k : LCNF.Code .impure) : M FnBody := do
+  noteStructType decl.fvarId decl.type
   let type := toIRType decl.type
   let continueLet (e : Expr) : M FnBody := do
     let letVar ← bindVar decl.fvarId
@@ -209,12 +261,22 @@ partial def lowerLet (decl : LCNF.LetDecl .impure) (k : LCNF.Code .impure) : M F
     withGetFVarValue var fun var =>
       continueLet (.uproj i var)
   | .sproj i offset var _ =>
+    let srcObjs ← structObjsOf var
     withGetFVarValue var fun var => do
       if let some (typeName, ssize) := decl.type.struct? then
         let dst ← bindVar decl.fvarId
         return ← projStructField dst var typeName offset ssize (← lowerCode k)
-      continueLet (.sproj i offset var)
-  | .ctor info args _ => continueLet (.ctor (lowerCtorInfo info) (← args.mapM lowerArg))
+          decl.type.structObjs srcObjs
+      if srcObjs != 0 && decl.type.isObj then
+        return ← continueLet (.proj (objSlot srcObjs offset) var)
+      continueLet (.sproj (if srcObjs != 0 then numObjsOf srcObjs else i) offset var)
+  | .ctor info args _ =>
+    -- A `struct` with objects has them as object fields (`copyObjs`).
+    let info := lowerCtorInfo info
+    let objs := decl.type.structObjs
+    let info := if objs != 0 then
+        { info with size := (Lean.Expr.structObjOffsets decl.type).size } else info
+    continueLet (.ctor info (← args.mapM lowerArg))
   | .fap fn args =>
     if args.isEmpty then
       if let some (typeName, ssize) := decl.type.struct? then
@@ -222,7 +284,8 @@ partial def lowerLet (decl : LCNF.LetDecl .impure) (k : LCNF.Code .impure) : M F
         -- nothing counts references to, is a copy of it, as boxing and projecting copy.
         let shared ← freshVar
         let dst ← bindVar decl.fvarId
-        return .vdecl shared .object (.fap fn #[]) (← copyValue dst shared typeName ssize (← lowerCode k))
+        return .vdecl shared .object (.fap fn #[])
+          (← copyValue dst shared typeName ssize (← lowerCode k) decl.type.structObjs)
     continueLet (.fap fn (← args.mapM lowerArg))
   | .pap fn args => continueLet (.pap fn (← args.mapM lowerArg))
   | .fvar fvarId args =>
@@ -240,14 +303,14 @@ partial def lowerLet (decl : LCNF.LetDecl .impure) (k : LCNF.Code .impure) : M F
     withGetFVarValue var fun var => do
       if let some (typeName, ssize) := ty.struct? then
         let dst ← bindVar decl.fvarId
-        copyValue dst var typeName ssize (← lowerCode k)
+        copyValue dst var typeName ssize (← lowerCode k) ty.structObjs
       else
         continueLet (.box (toIRType ty) var)
   | .unbox var =>
     withGetFVarValue var fun var => do
       if let some (typeName, ssize) := decl.type.struct? then
         let dst ← bindVar decl.fvarId
-        copyValue dst var typeName ssize (← lowerCode k)
+        copyValue dst var typeName ssize (← lowerCode k) decl.type.structObjs
       else
         continueLet (.unbox var)
   | .isShared var =>
