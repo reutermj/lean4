@@ -63,41 +63,69 @@ def minMax (xs : Array UInt64) : UInt64 × UInt64 := Id.run do
     hi := max hi x
   return (lo, hi)
 
--- The state returned on two paths out of the loop: each rebuilds it, the loop does not.
+-- The state, holding boxed scalars, returned on two paths out of the loop: each rebuilds it,
+-- the loop does not.
 /--
 trace: [Compiler.saveMono] size: 16
-    def twoExits._flat i s_0 s_1 : Prod Nat Nat :=
+    def twoExits._flat i s_0 s_1 : Prod UInt64 UInt64 :=
       let zero := 0;
       let isZero := Nat.decEq i zero;
-      cases isZero : Prod Nat Nat
+      cases isZero : Prod UInt64 UInt64
       | Bool.true =>
         let _flat := Prod.mk ◾ ◾ s_0 s_1;
         return _flat
       | Bool.false =>
         let _x.1 := 100;
-        let _x.2 := Nat.decLt _x.1 s_0;
-        cases _x.2 : Prod Nat Nat
+        let _x.2 := UInt64.decLt _x.1 s_0;
+        cases _x.2 : Prod UInt64 UInt64
         | Bool.false =>
           let one := 1;
           let n.3 := Nat.sub i one;
-          let _x.4 := Nat.add s_0 s_1;
+          let _x.4 := UInt64.add s_0 s_1;
           let _x.5 := twoExits._flat n.3 s_1 _x.4;
           return _x.5
         | Bool.true =>
           let _flat := Prod.mk ◾ ◾ s_0 s_1;
           return _flat
 [Compiler.saveMono] size: 3
-    def twoExits i s : Prod Nat Nat :=
+    def twoExits i s : Prod UInt64 UInt64 :=
       let _flat := s # 0;
       let _flat := s # 1;
       let _x.1 := twoExits._flat i _flat _flat;
       return _x.1
 -/
 #guard_msgs in
-def twoExits (i : Nat) (s : Nat × Nat) : Nat × Nat :=
+def twoExits (i : Nat) (s : UInt64 × UInt64) : UInt64 × UInt64 :=
   match i with
   | 0 => s
   | i + 1 => if s.1 > 100 then s else twoExits i (s.2, s.1 + s.2)
+
+-- A state without boxed scalars, returned whole: the loop allocates nothing per iteration when the
+-- runtime reuses the pair in place, so flattening would only add a rebuild where it ends. Not
+-- flattened.
+/--
+trace: [Compiler.saveMono] size: 12
+    def fibPair i s : Prod Nat Nat :=
+      let zero := 0;
+      let isZero := Nat.decEq i zero;
+      cases isZero : Prod Nat Nat
+      | Bool.true =>
+        return s
+      | Bool.false =>
+        cases s : Prod Nat Nat
+        | Prod.mk fst snd =>
+          let one := 1;
+          let n.1 := Nat.sub i one;
+          let _x.2 := Nat.add fst snd;
+          let _x.3 := Prod.mk ◾ ◾ snd _x.2;
+          let _x.4 := fibPair n.1 _x.3;
+          return _x.4
+-/
+#guard_msgs in
+def fibPair (i : Nat) (s : Nat × Nat) : Nat × Nat :=
+  match i with
+  | 0 => s
+  | i + 1 => fibPair i (s.2, s.1 + s.2)
 
 -- Passing the state on to another function of the mutual block would rebuild it on every call,
 -- so it is not flattened.

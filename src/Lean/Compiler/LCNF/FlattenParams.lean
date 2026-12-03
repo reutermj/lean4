@@ -123,14 +123,16 @@ structure UseCtx where
   /-- The parameter and its index. -/
   x : FVarId
   idx : Nat
+  /-- Whether the structure may be used whole where the code cannot loop again (see `boxesScalar`). -/
+  allowExitUses : Bool
 
 /--
 Whether the parameter `x` is used in `code` only where flattening it saves work or costs nothing,
 and whether `code` calls `self` (recorded in the state). Wherever the code can loop again, `x` may
 only be the discriminant of a `cases`, the structure of a projection, or the argument `idx` of a
 call to `self`, which the worker passes as fields. Any other use is allowed only on a path that
-cannot loop again, such as the one where a loop returns its state: the worker rebuilds the
-structure there, once. Inside a local function `x` may only be taken apart, since where that
+cannot loop again, such as the one where a loop returns its state, and only when `allowExitUses`:
+the worker rebuilds the structure there, once. Inside a local function `x` may only be taken apart, since where that
 function is called is not tracked.
 -/
 partial def usedWhereFlatteningPays (ctx : UseCtx) (code : Code .pure) (inFun := false) :
@@ -139,7 +141,8 @@ partial def usedWhereFlatteningPays (ctx : UseCtx) (code : Code .pure) (inFun :=
     | .fvar y => y == ctx.x
     | _ => false
   -- A use of `x` other than taking it apart, in `here`, which must not be able to loop again.
-  let exitUse (here : Code .pure) : Bool := !inFun && !reachesLoop ctx.block ctx.looping here
+  let exitUse (here : Code .pure) : Bool :=
+    ctx.allowExitUses && !inFun && !reachesLoop ctx.block ctx.looping here
   match code with
   | .let decl k =>
     let ok := match decl.value with
@@ -162,8 +165,20 @@ partial def usedWhereFlatteningPays (ctx : UseCtx) (code : Code .pure) (inFun :=
       (← usedWhereFlatteningPays ctx k inFun)
   | .cases c => c.alts.allM fun alt => usedWhereFlatteningPays ctx alt.getCode inFun
   | .jmp _ args => return !args.any mentions || exitUse code
-  | .return y => return y != ctx.x || !inFun
+  | .return y => return y != ctx.x || (ctx.allowExitUses && !inFun)
   | .unreach _ => return true
+
+/--
+Whether a value of mono type `type` is boxed in a heap object of its own when stored in a structure.
+Updating such a field allocates on every iteration even where the runtime reuses the structure in
+place, so flattening a structure holding one saves an allocation per iteration; otherwise a loop
+whose state is uniquely owned may allocate nothing, and rebuilding the structure where the loop
+ends would only add work.
+-/
+def boxesScalar (type : Expr) : Bool :=
+  match type with
+  | .const ``UInt64 _ | .const ``USize _ | .const ``Float _ | .const ``Float32 _ => true
+  | _ => false
 
 /--
 Whether `arg` is a closed value: built only from literals and constants, so that `extractClosed`
@@ -309,7 +324,10 @@ def Decl.flattenParams? (decl : Decl .pure) (block : NameSet) :
   for h : idx in *...decl.params.size do
     let p := decl.params[idx]
     let some info ← structInfo? p.type | continue
-    let useCtx := { self := decl.name, block, looping, x := p.fvarId, idx }
+    -- Rebuilding the structure where it is used whole costs an allocation each time the loop ends,
+    -- which only a per-iteration saving pays for.
+    let allowExitUses := info.fieldTypes.any boxesScalar
+    let useCtx := { self := decl.name, block, looping, x := p.fvarId, idx, allowExitUses }
     let (ok, recursive) ← (usedWhereFlatteningPays useCtx code).run false
     unless ok && recursive do continue
     unless ← rebuiltForSelf decl.name idx info.ctorName code do continue

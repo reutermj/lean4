@@ -84,7 +84,7 @@ def firstRepeat (xs : List Nat) : Option (Nat × Nat) := Id.run do
   return none
 
 /-- The whole state returned on two different paths out of the loop. -/
-def twoExits (i : Nat) (s : Nat × Nat) : Nat × Nat :=
+def twoExits (i : Nat) (s : UInt64 × UInt64) : UInt64 × UInt64 :=
   match i with
   | 0 => s
   | i + 1 => if s.1 > 100 then s else twoExits i (s.2, s.1 + s.2)
