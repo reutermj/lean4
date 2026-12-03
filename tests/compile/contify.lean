@@ -84,6 +84,21 @@ def logEvens (xs : List Nat) : StateM (Array String) Nat := do
     modify (·.push s!"saw {x}")
   return kept
 
+@[noinline] def big (n : Nat) : Nat := n * 3 + 7
+
+/--
+A local function tail-called from inside another that is contified. It must stay a function:
+as a join point, its `return` would skip the code after the `let`.
+-/
+def tailCalleeOfContified (c d e : Bool) (n : Nat) : Nat :=
+  let r :=
+    if c then
+      let g := fun (x : Nat) => big (big x + n) + big (x + big n)
+      let h := fun (y : Nat) => if d then g (big y) else g (big (y + 2))
+      if e then h (big n) else h (big (n + 5))
+    else big (big n)
+  r + 1
+
 def main : IO Unit := do
   IO.println (collatzSteps 27)
   IO.println (countAndSum #[1, 5, 2, 8, 3, 4])
@@ -96,3 +111,5 @@ def main : IO Unit := do
   let (kept, log) := (logEvens [1, 2, 3, 4]).run #[]
   IO.println kept
   IO.println log
+  IO.println [tailCalleeOfContified true true true 1, tailCalleeOfContified true false true 1,
+    tailCalleeOfContified true true false 1, tailCalleeOfContified false true true 1]

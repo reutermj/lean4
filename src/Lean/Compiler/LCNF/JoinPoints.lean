@@ -149,7 +149,16 @@ earlier call continued differently.
 private def setCont (fvarId : FVarId) (cont : Option FVarId) : FindM Unit := do
   let some info ← findCandidate? fvarId | return
   match info.cont with
-  | none => modifyCandidates fun cs => cs.insert fvarId { info with cont := some cont }
+  | none =>
+    if cont.isSome then
+      /- The candidates tail-called from inside this one (see `addDependency`) would become join
+      points that return from the enclosing function. Once this one's `return`s jump to a join
+      point instead, theirs would skip it, so they stay functions. Every such dependency is
+      recorded while visiting this candidate's body, before any call to it. -/
+      modifyCandidates fun cs => cs.insert fvarId { info with cont := some cont, associated := {} }
+      info.associated.forM eraseCandidate
+    else
+      modifyCandidates fun cs => cs.insert fvarId { info with cont := some cont }
   | some c => if c != cont then eraseCandidate fvarId
 
 /--
@@ -161,9 +170,9 @@ Find all `fun` declarations that qualify as a join point, that is:
   let res := f arg
   goto j res
   ```
-  The `return`s of such a `fun` become jumps to `j`. This is what a local function becomes when
-  the simplifier inlines the function it was a tail call of: `do` notation's join points do when
-  the body of a loop is inlined into the loop.
+  The `return`s of such a `fun` become jumps to `j`. `do` notation produces such functions for
+  the code following an `if` in a loop body, once the simplifier has inlined the loop body into
+  the loop.
 
 Where a `fun` `f` is in tail position iff it is called as follows:
 ```
@@ -182,7 +191,7 @@ def test (b : Bool) (x y : Nat) : Nat :=
   fun f y =>
     let x := Nat.add y y
     myjp x
-  fun f y =>
+  fun g y =>
     let x := Nat.mul y y
     myjp x
   cases b (f x) (g y)
@@ -217,14 +226,24 @@ where
           else
             eraseCandidate fvarId
     | .jmp j #[.fvar valId], .fvar fvarId args =>
-      args.forM removeCandidatesInArg
-      if let some candidateInfo ← findCandidate? fvarId then
-        if !(← getConfig).contify || valId != decl.fvarId || args.size != candidateInfo.arity ||
-            (← read).definitionDepth != (← read).scope.get! fvarId ||
-            !candidateInfo.jps.contains j then
-          eraseCandidate fvarId
-        else
-          setCont fvarId (some j)
+      if valId != decl.fvarId then
+        -- The jump does not pass on the call's result: an ordinary use, as in the case below.
+        removeCandidatesInLetValue decl.value
+        go k
+      else
+        args.forM removeCandidatesInArg
+        if let some candidateInfo ← findCandidate? fvarId then
+          if !(← getConfig).contify || args.size != candidateInfo.arity then
+            eraseCandidate fvarId
+          -- A call from inside a nested `fun` cannot become a jump to the candidate.
+          else if (← read).definitionDepth != (← read).scope.get! fvarId then
+            eraseCandidate fvarId
+          -- The candidate's `return`s become jumps to `j`, so `j` must be in scope where it is
+          -- declared.
+          else if !candidateInfo.jps.contains j then
+            eraseCandidate fvarId
+          else
+            setCont fvarId (some j)
     | _, _ =>
       removeCandidatesInLetValue decl.value
       go k
