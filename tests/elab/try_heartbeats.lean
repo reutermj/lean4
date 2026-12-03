@@ -38,8 +38,8 @@ Hint: Additional diagnostic information may be available using the `set_option d
 example : CustomGoal := by
   expensive_meta_tactic
 
--- It succeeds with 500 heartbeats (establishes threshold)
-set_option maxHeartbeats 500 in
+-- It succeeds with 300 heartbeats (establishes threshold)
+set_option maxHeartbeats 300 in
 #guard_msgs in
 example : CustomGoal := by
   expensive_meta_tactic
@@ -66,13 +66,13 @@ info: Try this:
 example : CustomGoal := by
   try?
 
--- With 500 heartbeats, both should appear.
+-- With 300 heartbeats, both should appear.
 /--
 info: Try these:
   [apply] expensive_meta_tactic
   [apply] exact customGoalHolds✝
 -/
 #guard_msgs in
-set_option maxHeartbeats 500 in
+set_option maxHeartbeats 300 in
 example : CustomGoal := by
   try?

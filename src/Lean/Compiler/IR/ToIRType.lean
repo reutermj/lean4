@@ -46,7 +46,8 @@ def toIRType (type : Lean.Expr) : IRType :=
   | LCNF.ImpureType.tobject => .tobject
   | LCNF.ImpureType.tagged => .tagged
   | LCNF.ImpureType.void => .void
-  | _ => unreachable!
+  -- The interpreter represents a `res` value by its constructor object.
+  | t => if LCNF.ImpureType.isRes t then .tobject else unreachable!
 
 end IR
 end Lean
