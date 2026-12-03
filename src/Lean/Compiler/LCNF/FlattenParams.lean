@@ -166,9 +166,25 @@ partial def usedWhereFlatteningPays (ctx : UseCtx) (code : Code .pure) (inFun :=
   | .unreach _ => return true
 
 /--
+Whether `arg` is a closed value: built only from literals and constants, so that `extractClosed`
+computes it once instead of on every iteration.
+-/
+partial def isClosedArg (arg : Arg .pure) : CompilerM Bool := do
+  match arg with
+  | .erased | .type .. => return true
+  | .fvar y =>
+    match ← findLetValue? (pu := .pure) y with
+    | some (.lit ..) | some .erased => return true
+    | some (.const _ _ args) => args.allM isClosedArg
+    | _ => return false
+
+/--
 Whether some call to `self` in `code` passes, as its argument `idx`, a structure built there with
-`ctorName`. Only then does flattening save work: a parameter passed on unchanged, such as an
-environment a loop reads from, would only be split into more parameters.
+`ctorName` from some value that is not closed. Only then does flattening save work: a parameter
+passed on unchanged, such as an environment a loop reads from, would only be split into more
+parameters, and a closed structure, such as the `(none, ())` state of a loop that can return
+early, is built once by `extractClosed`, while flattening would rebuild it from the fields
+wherever it is used whole.
 -/
 partial def rebuiltForSelf (self : Name) (idx : Nat) (ctorName : Name) (code : Code .pure) :
     CompilerM Bool := do
@@ -177,8 +193,8 @@ partial def rebuiltForSelf (self : Name) (idx : Nat) (ctorName : Name) (code : C
     if let .const n _ args := decl.value then
       if n == self then
         if let some (.fvar y) := args[idx]? then
-          if let some (.const c _ _) ← findLetValue? (pu := .pure) y then
-            if c == ctorName then return true
+          if let some (.const c _ fields) ← findLetValue? (pu := .pure) y then
+            if c == ctorName && !(← fields.allM isClosedArg) then return true
     rebuiltForSelf self idx ctorName k
   | .jp decl k | .fun decl k =>
     return (← rebuiltForSelf self idx ctorName decl.value) || (← rebuiltForSelf self idx ctorName k)
