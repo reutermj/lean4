@@ -19,6 +19,16 @@ namespace JoinPointFinder
 
 open ScopeM
 
+/-- How the calls to a join point candidate continue. -/
+inductive Continuation where
+  /-- No call has been seen yet. -/
+  | unknown
+  /-- The calls are in tail position. -/
+  | tail
+  /-- The calls pass their results to the join point `j`. -/
+  | jmp (j : FVarId)
+  deriving Inhabited, BEq
+
 /--
 Info about a join point candidate (a `fun` declaration) during the find phase.
 -/
@@ -32,6 +42,10 @@ structure CandidateInfo where
   For a more detailed explanation see the documentation of `find`
   -/
   associated : Std.HashSet FVarId
+  /-- How every call seen so far continues. -/
+  cont : Continuation := .unknown
+  /-- The join points in scope where the candidate is declared, which it may jump to. -/
+  jps : FVarIdSet := {}
   deriving Inhabited
 
 structure FindCtx where
@@ -50,6 +64,8 @@ structure FindCtx where
   The current function binder we are inside of if any.
   -/
   currentFunction : Option FVarId := none
+  /-- The join points in scope, up to the innermost `fun` binder. -/
+  jps : FVarIdSet := {}
 
 /--
 The state for the join point candidate finder.
@@ -63,7 +79,14 @@ structure FindState where
 
 abbrev FindM := ReaderT FindCtx StateRefT FindState CompilerM
 
-abbrev ReplaceCtx := Std.HashMap FVarId Name
+/-- How a join point candidate is replaced. -/
+structure Replacement where
+  /-- The name of the new join point. -/
+  name : Name
+  /-- The join point the candidate's calls passed their results to, if any. -/
+  jmpTo? : Option FVarId
+
+abbrev ReplaceCtx := Std.HashMap FVarId Replacement
 abbrev ReplaceM := ReaderT ReplaceCtx CompilerM
 
 /--
@@ -105,7 +128,7 @@ private partial def removeCandidatesInLetValue (e : LetValue .pure) : FindM Unit
 Add a new join point candidate to the state.
 -/
 private def addCandidate (fvarId : FVarId) (arity : Nat) : FindM Unit := do
-  let cinfo := { arity, associated := ∅ }
+  let cinfo := { arity, associated := ∅, jps := (← read).jps }
   modifyCandidates fun cs => cs.insert fvarId cinfo
 
 /--
@@ -121,7 +144,8 @@ private def withFnBody (decl : FunDecl .pure) (x : FindM α) : FindM α :=
     withReader (fun ctx => {
         ctx with
           definitionDepth := ctx.definitionDepth + 1,
-          currentFunction := some decl.fvarId }) do
+          currentFunction := some decl.fvarId,
+          jps := {} }) do
       x
 
 @[inline]
@@ -132,9 +156,36 @@ private def withFnDefined (decl : FunDecl .pure) (x : FindM α) : FindM α :=
       x
 
 /--
+Record that a call to the candidate `fvarId` continues with `cont`, and erase the candidate if an
+earlier call continued differently.
+-/
+private def setCont (fvarId : FVarId) (cont : Continuation) : FindM Unit := do
+  let some info ← findCandidate? fvarId | return
+  match info.cont with
+  | .unknown =>
+    if cont matches .jmp _ then
+      /- The candidates tail-called from inside this one (see `addDependency`) would become join
+      points that return from the enclosing function. Once this one's `return`s jump to a join
+      point instead, theirs would skip it, so they stay functions. Every such dependency is
+      recorded while visiting this candidate's body, before any call to it. -/
+      modifyCandidates fun cs => cs.insert fvarId { info with cont, associated := {} }
+      info.associated.forM eraseCandidate
+    else
+      modifyCandidates fun cs => cs.insert fvarId { info with cont }
+  | c => if c != cont then eraseCandidate fvarId
+
+/--
 Find all `fun` declarations that qualify as a join point, that is:
 - are always fully applied
-- are always called in tail position
+- are always called in tail position, or always with their result passed straight to the same
+  join point `j`, which is in scope where they are declared:
+  ```
+  let res := f arg
+  goto j res
+  ```
+  The `return`s of such a `fun` become jumps to `j`. `do` notation produces such functions for
+  the code following an `if` in a loop body, once the simplifier has inlined the loop body into
+  the loop.
 
 Where a `fun` `f` is in tail position iff it is called as follows:
 ```
@@ -153,7 +204,7 @@ def test (b : Bool) (x y : Nat) : Nat :=
   fun f y =>
     let x := Nat.add y y
     myjp x
-  fun f y =>
+  fun g y =>
     let x := Nat.mul y y
     myjp x
   cases b (f x) (g y)
@@ -181,11 +232,31 @@ where
           let currDepth := (← read).definitionDepth
           let calleeDepth := (← read).scope.get! fvarId
           if currDepth == calleeDepth then
-            return ()
+            setCont fvarId .tail
           else if calleeDepth + 1 == currDepth then
+            setCont fvarId .tail
             addDependency fvarId (← read).currentFunction.get!
           else
             eraseCandidate fvarId
+    | .jmp j #[.fvar valId], .fvar fvarId args =>
+      if valId != decl.fvarId then
+        -- The jump does not pass on the call's result: an ordinary use, as in the case below.
+        removeCandidatesInLetValue decl.value
+        go k
+      else
+        args.forM removeCandidatesInArg
+        if let some candidateInfo ← findCandidate? fvarId then
+          if !(← getConfig).contify || args.size != candidateInfo.arity then
+            eraseCandidate fvarId
+          -- A call from inside a nested `fun` cannot become a jump to the candidate.
+          else if (← read).definitionDepth != (← read).scope.get! fvarId then
+            eraseCandidate fvarId
+          -- The candidate's `return`s become jumps to `j`, so `j` must be in scope where it is
+          -- declared.
+          else if !candidateInfo.jps.contains j then
+            eraseCandidate fvarId
+          else
+            setCont fvarId (.jmp j)
     | _, _ =>
       removeCandidatesInLetValue decl.value
       go k
@@ -197,7 +268,8 @@ where
       go k
   | .jp decl k => do
     go decl.value
-    go k
+    withReader (fun ctx => { ctx with jps := ctx.jps.insert decl.fvarId }) do
+      go k
   | .jmp _ args => args.forM removeCandidatesInArg
   | .return val => eraseCandidate val
   | .cases c => c.alts.forM (·.forCodeM go)
@@ -208,7 +280,11 @@ Replace all join point candidate `fun` declarations with `jp` ones
 and all calls to them with `jmp`s.
 -/
 partial def replace (decl : Decl .pure) (state : FindState) : CompilerM (Decl .pure) := do
-  let mapper := fun acc cname _ => do return acc.insert cname (← mkFreshJpName)
+  let mapper := fun acc cname info => do
+    let jmpTo? := match info.cont with
+      | .jmp j => some j
+      | _ => none
+    return acc.insert cname { name := ← mkFreshJpName, jmpTo? }
   let replaceCtx : ReplaceCtx ← state.candidates.foldM (init := ∅) mapper
   let newValue ← decl.value.mapCodeM go |>.run replaceCtx
   return { decl with value := newValue }
@@ -226,11 +302,23 @@ where
             return code
         else
           return code
+      | .jmp j #[.fvar valId], .fvar fvarId args =>
+        if valId == decl.fvarId && (← read)[fvarId]?.any (·.jmpTo? == some j) then
+          eraseLetDecl decl
+          return .jmp fvarId args
+        else
+          return code
       | _, _ => return Code.updateLet! code decl (← go k)
     | .fun decl k =>
-      if let some replacement := (← read)[decl.fvarId]? then
-        let newValue ← go decl.value
-        let newDecl := ⟨decl.fvarId, replacement, decl.params, decl.type, newValue⟩
+      if let some { name := replacement, jmpTo? } := (← read)[decl.fvarId]? then
+        let mut newValue ← go decl.value
+        let mut type := decl.type
+        if let some j := jmpTo? then
+          let jDecl ← getFunDecl (pu := .pure) j
+          let resultType ← jDecl.value.inferType
+          newValue ← retarget j resultType newValue
+          type ← mkForallParams decl.params (← newValue.inferType)
+        let newDecl := ⟨decl.fvarId, replacement, decl.params, type, newValue⟩
         modifyLCtx fun lctx => lctx.addFunDecl newDecl
         return .jp newDecl (← go k)
       else
@@ -243,6 +331,21 @@ where
       return Code.updateCases! code cs.resultType cs.discr (← cs.alts.mapMonoM (·.mapCodeM go))
     | .jmp .. | .return .. | .unreach .. =>
       return code
+  /-- Make `code`, the body of a function becoming a join point, jump to `j` where it returns. -/
+  retarget (j : FVarId) (resultType : Expr) (code : Code .pure) : CompilerM (Code .pure) := do
+    match code with
+    | .let decl k => return code.updateLet! decl (← retarget j resultType k)
+    | .fun decl k => return code.updateFun! decl (← retarget j resultType k)
+    | .jp decl k =>
+      let value ← retarget j resultType decl.value
+      let decl ← decl.update' (← mkForallParams decl.params (← value.inferType)) value
+      return code.updateFun! decl (← retarget j resultType k)
+    | .cases cs =>
+      let alts ← cs.alts.mapMonoM (·.mapCodeM (retarget j resultType))
+      return code.updateCases! resultType cs.discr alts
+    | .return y => return .jmp j #[.fvar y]
+    | .unreach _ => return .unreach resultType
+    | .jmp .. => return code
 
 end JoinPointFinder
 
