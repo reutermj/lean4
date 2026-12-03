@@ -28,8 +28,8 @@ def loop (n : UInt64) (a : Prod Body UInt64) : Prod Body UInt64 :=
     let _x.7 := loop n _x.6
 ```
 Every iteration allocates the tuple, and a field that would otherwise be passed by value, such as a
-scalar or an `[unboxed_struct]`, is boxed into it. When a recursive function uses such a parameter
-only through `cases` and projections, this pass gives it a worker taking the fields instead:
+scalar, is boxed into it. When a recursive function only takes such a parameter apart wherever it
+can loop again, this pass gives it a worker taking the fields instead:
 ```
 def loop._flat (n : UInt64) (fst : Body) (snd : UInt64) : Prod Body UInt64 :=
   let a := Prod.mk ◾ ◾ fst snd
@@ -40,7 +40,10 @@ def loop (n : UInt64) (a : Prod Body UInt64) : Prod Body UInt64 :=
   loop._flat n (proj[0] a) (proj[1] a)   -- inlined at its uses
 ```
 The next `simp` resolves the `cases` and projections of the constructors, after which the tuples are
-dead: the fields travel from iteration to iteration in their own representation.
+dead: the fields travel from iteration to iteration in their own representation. Where the function
+uses the whole structure on a path that cannot loop again, such as a loop returning its state when
+it ends, the worker's rebuilt structure is still used there, and `floatLetIn` moves its
+construction into that path, so it is built once, when the loop ends.
 -/
 
 namespace FlattenParams
@@ -66,29 +69,68 @@ def structFields? (type : Expr) : CoreM (Option (Name × Nat × Array Expr)) := 
   return some (ctorName, numParams, fieldTypes)
 
 /--
-Whether `x` occurs in `code` only as the discriminant of a `cases`, as the structure of a
-projection, or as an argument of a call to `self` (which the worker rewrites), and whether `code`
-calls `self` at all.
+Whether running `code` can lead to a call to `self`: directly, through a local function that calls
+it, or by jumping to one of `looping`, the join points that can.
 -/
-partial def onlyTakenApart (self : Name) (x : FVarId) (code : Code .pure) : StateT Bool CompilerM Bool := do
-  let argOk (arg : Arg .pure) : Bool := match arg with
-    | .fvar y => y != x
-    | _ => true
+partial def reachesSelf (self : Name) (looping : FVarIdSet) (code : Code .pure) : Bool :=
   match code with
   | .let decl k =>
-    let ok ← match decl.value with
-      | .proj _ _ _ => pure true
+    (match decl.value with | .const n .. => n == self | _ => false) || reachesSelf self looping k
+  | .fun decl k => reachesSelf self looping decl.value || reachesSelf self looping k
+  | .jp _ k => reachesSelf self looping k
+  | .jmp j _ => looping.contains j
+  | .cases c => c.alts.any fun alt => reachesSelf self looping alt.getCode
+  | .return .. | .unreach .. => false
+
+/-- The join points declared in `code` whose bodies can lead to a call to `self`. -/
+partial def loopingJps (self : Name) (code : Code .pure) (acc : FVarIdSet := {}) : FVarIdSet :=
+  match code with
+  | .let _ k => loopingJps self k acc
+  | .fun decl k => loopingJps self k (loopingJps self decl.value acc)
+  -- A join point's body can only jump to join points declared before it, so `acc` already holds
+  -- every one it can reach.
+  | .jp decl k =>
+    let acc := loopingJps self decl.value acc
+    let acc := if reachesSelf self acc decl.value then acc.insert decl.fvarId else acc
+    loopingJps self k acc
+  | .cases c => c.alts.foldl (fun acc alt => loopingJps self alt.getCode acc) acc
+  | .jmp .. | .return .. | .unreach .. => acc
+
+/--
+Whether `x` is used in `code` only where flattening it saves work or costs nothing, and whether
+`code` calls `self` at all. Where it loops, `x` may only be the discriminant of a `cases`, the
+structure of a projection, or an argument of a call to `self` (which the worker rewrites). On a
+path that cannot reach a call to `self`, such as the one where a loop returns its state, it may be
+used in any way: the worker rebuilds it from its fields there, once, after the loop. Inside a local
+function it may only be taken apart, since where that function is called is not tracked.
+-/
+partial def usedWhereFlatteningPays (self : Name) (looping : FVarIdSet) (x : FVarId)
+    (code : Code .pure) (inFun := false) : StateT Bool CompilerM Bool := do
+  let mentions (arg : Arg .pure) : Bool := match arg with
+    | .fvar y => y == x
+    | _ => false
+  -- A use of `x` other than taking it apart, followed by `rest`.
+  let exitUse (rest : Code .pure) : Bool := !inFun && !reachesSelf self looping rest
+  match code with
+  | .let decl k =>
+    let ok := match decl.value with
+      | .proj _ _ _ | .erased | .lit .. => true
       | .const n _ args =>
-        if n == self then set true; pure true
-        else pure (args.all argOk)
-      | .fvar f args => pure (f != x && args.all argOk)
-      | .erased | .lit .. => pure true
-    if ok then onlyTakenApart self x k else return false
-  | .jp decl k | .fun decl k =>
-    return (← onlyTakenApart self x decl.value) && (← onlyTakenApart self x k)
-  | .cases c => c.alts.allM fun alt => onlyTakenApart self x alt.getCode
-  | .jmp _ args => return args.all argOk
-  | .return y => return y != x
+        if n == self then true
+        else !args.any mentions || exitUse k
+      | .fvar f args => (f != x && !args.any mentions) || exitUse k
+    if let .const n .. := decl.value then
+      if n == self then set true
+    if ok then usedWhereFlatteningPays self looping x k inFun else return false
+  | .fun decl k =>
+    return (← usedWhereFlatteningPays self looping x decl.value (inFun := true)) &&
+      (← usedWhereFlatteningPays self looping x k inFun)
+  | .jp decl k =>
+    return (← usedWhereFlatteningPays self looping x decl.value inFun) &&
+      (← usedWhereFlatteningPays self looping x k inFun)
+  | .cases c => c.alts.allM fun alt => usedWhereFlatteningPays self looping x alt.getCode inFun
+  | .jmp j args => return !args.any mentions || (!inFun && !looping.contains j)
+  | .return y => return y != x || !inFun
   | .unreach _ => return true
 
 /--
@@ -159,7 +201,8 @@ def Decl.flattenParams (decl : Decl .pure) : CompilerM (Array (Decl .pure)) := d
   for h : idx in *...decl.params.size do
     let p := decl.params[idx]
     let some (ctorName, numParams, fieldTypes) ← structFields? p.type | continue
-    let (ok, recursive) ← (onlyTakenApart decl.name p.fvarId code).run false
+    let looping := loopingJps decl.name code
+    let (ok, recursive) ← (usedWhereFlatteningPays decl.name looping p.fvarId code).run false
     unless ok && recursive do continue
     unless ← rebuiltForSelf decl.name idx ctorName code do continue
     let .const typeName _ := p.type.getAppFn | continue
