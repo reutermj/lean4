@@ -48,6 +48,10 @@ structure ConfigOptions where
   Insert reset-reuse instructions.
   -/
   resetReuse : Bool := true
+  /--
+  Turn a local function whose calls all pass their result to the same join point into a join point.
+  -/
+  contify : Bool := true
   deriving Inhabited
 
 register_builtin_option compiler.small : Nat := {
@@ -85,6 +89,11 @@ register_builtin_option compiler.reuse : Bool := {
   descr    := "heuristically insert reset/reuse instruction pairs"
 }
 
+register_builtin_option compiler.contify : Bool := {
+  defValue := true
+  descr    := "(compiler) turn local functions whose calls all continue with the same join point into join points"
+}
+
 def toConfigOptions (opts : Options) : ConfigOptions := {
   smallThreshold := compiler.small.get opts
   maxRecInline   := compiler.maxRecInline.get opts
@@ -93,6 +102,7 @@ def toConfigOptions (opts : Options) : ConfigOptions := {
   extractClosed := compiler.extract_closed.get opts
   maxRecSpecialize := compiler.maxRecSpecialize.get opts
   resetReuse := compiler.reuse.get opts
+  contify := compiler.contify.get opts
 }
 
 end Lean.Compiler.LCNF
