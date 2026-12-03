@@ -570,7 +570,12 @@ def LetDecl.explicitRc (code : Code .impure) (decl : LetDecl .impure) (k : Code 
     | .fvar fvarId args =>
       let allArgs := args.push <| .fvar fvarId
       addIncBeforeConsumeAll allArgs (code.updateLet! decl k)
-    | .lit .. | .box .. | .reset .. | .erased .. =>
+    | .box (fvarId := fvarId) .. =>
+      -- Boxing copies a `res` value's reference into the new object, leaving the `res` to be
+      -- released like any value; scalars hold no reference.
+      let k ← addDecIfNeeded fvarId k
+      pure <| code.updateLet! decl k
+    | .lit .. | .reset .. | .erased .. =>
       pure <| code.updateLet! decl k
     | .isShared .. => unreachable!
   useLetValue decl.value

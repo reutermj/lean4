@@ -377,6 +377,21 @@ extern "C" LEAN_EXPORT lean_object * lean_alloc_object(size_t sz) {
 #endif
 }
 
+extern "C" LEAN_EXPORT lean_obj_res lean_res_box(lean_res r, size_t mask) {
+    if ((mask >> r.m_tag) & 1) {
+        lean_object * o = lean_alloc_ctor((unsigned)r.m_tag, 1, 0);
+        lean_ctor_set(o, 0, r.m_val);
+        return o;
+    } else {
+        return lean_box(r.m_tag);
+    }
+}
+
+extern "C" LEAN_EXPORT lean_obj_res lean_res_box_borrowed(lean_res r, size_t mask) {
+    lean_inc(r.m_val);
+    return lean_res_box(r, mask);
+}
+
 static void deactivate_task(lean_task_object * t);
 static void deactivate_promise(lean_promise_object * t);
 

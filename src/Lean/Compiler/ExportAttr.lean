@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Attributes
+import Init.Data.Range.Polymorphic.Iterators
 
 public section
 
@@ -65,6 +66,16 @@ builtin_initialize exportAttr : ParametricAttribute Name ←
 @[export lean_get_export_name_for]
 def getExportNameFor? (env : Environment) (n : Name) : Option Name :=
   exportAttr.getParam? env n
+
+/-- Returns the declarations the environment can see, by the names they are exported under. -/
+def getExportedDecls (env : Environment) : NameMap Name := Id.run do
+  let mut decls := {}
+  for modIdx in 0...env.header.moduleNames.size do
+    for (decl, exportName) in exportAttr.ext.getModuleEntries env modIdx do
+      decls := decls.insert exportName decl
+  for (decl, exportName) in (exportAttr.ext.getState env).2 do
+    decls := decls.insert exportName decl
+  return decls
 
 def isExport (env : Environment) (n : Name) : Bool :=
   -- The main function morally is an exported function as well. In particular,

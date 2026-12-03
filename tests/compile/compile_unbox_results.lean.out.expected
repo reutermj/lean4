@@ -1,0 +1,20 @@
+((some 4), none)
+((some 4), (none, (some 8)))
+(Except.ok 12, Except.error "too big: 200")
+(Shape.point, (Shape.circle 3, (Shape.square 12, Shape.point)))
+10
+ok 11
+caught step 100
+((some 3), ((some 5), (some 4)))
+((some 2), none)
+((some 20), ((some 21), none))
+[(some 4), none, (some 40), (some 41), (some 5)]
+error step 1000
+12
+found 1
+found 9
+none
+error bad key 200
+(some 4)
+[Many.c32, Many.some 4]
+(3, 10)

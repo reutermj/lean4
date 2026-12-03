@@ -101,7 +101,8 @@ where
       return (c.updateCont! k, changed)
     match c with
     | .let decl@{ value := .ctor info' ys _, .. } k =>
-      if ← mayReuse info info' then
+      -- A `res` value is built without allocating a constructor object.
+      if !ImpureType.isRes decl.type && (← mayReuse info info') then
         let updateNecessary := info.cidx != info'.cidx
         let code := .let (← decl.update decl.type (.reuse w info' updateNecessary ys)) k
         return (code, true)
@@ -262,7 +263,8 @@ partial def Code.insertResetReuse (c : Code .impure) : ReuseM (Code .impure) := 
         let alt ← alt.mapCodeM (·.insertResetReuse)
         match alt with
         | .ctorAlt info k =>
-          if info.isScalar || alreadyFound || borrowed then
+          -- A `res` value has no constructor object to reuse.
+          if info.isScalar || alreadyFound || borrowed || ImpureType.isRes (← getType cs.discr) then
             -- If `alreadyFound`, then we don't try to reuse memory cell to avoid
             -- double reset.
             return alt

@@ -48,6 +48,11 @@ structure ConfigOptions where
   Insert reset-reuse instructions.
   -/
   resetReuse : Bool := true
+  /--
+  Return values of types whose constructors have at most one field each in registers instead of
+  allocating a constructor object.
+  -/
+  unboxResults : Bool := true
   deriving Inhabited
 
 register_builtin_option compiler.small : Nat := {
@@ -85,6 +90,11 @@ register_builtin_option compiler.reuse : Bool := {
   descr    := "heuristically insert reset/reuse instruction pairs"
 }
 
+register_builtin_option compiler.unboxResults : Bool := {
+  defValue := true
+  descr    := "(compiler) return values such as `IO` results in registers instead of allocating them"
+}
+
 def toConfigOptions (opts : Options) : ConfigOptions := {
   smallThreshold := compiler.small.get opts
   maxRecInline   := compiler.maxRecInline.get opts
@@ -93,6 +103,7 @@ def toConfigOptions (opts : Options) : ConfigOptions := {
   extractClosed := compiler.extract_closed.get opts
   maxRecSpecialize := compiler.maxRecSpecialize.get opts
   resetReuse := compiler.reuse.get opts
+  unboxResults := compiler.unboxResults.get opts
 }
 
 end Lean.Compiler.LCNF

@@ -276,7 +276,10 @@ partial def Code.explicitBoxing (code : Code .impure) : BoxM (Code .impure) := d
       return code.updateSset! fvarId i offset y ty k
   | .cases cs =>
     let alts ← cs.alts.mapMonoM (·.mapCodeM (·.explicitBoxing))
-    castVarIfNeeded cs.discr (mkConst cs.typeName) fun discr =>
+    -- A `res` is taken apart as it is, without a constructor object.
+    let discrType ← getType cs.discr
+    let expected := if isRes discrType then discrType else mkConst cs.typeName
+    castVarIfNeeded cs.discr expected fun discr =>
       return code.updateCases! (← getResultType) discr alts
   | .return fvarId =>
     castVarIfNeeded fvarId (← getResultType) (fun fvarId => return code.updateReturn! fvarId)
@@ -310,7 +313,7 @@ where
         return tagged
     | .lit (.str ..) =>
       return object
-    | .ctor i _ => return i.type
+    | .ctor i _ => return if isRes currentType then currentType else i.type
     | .fvar .. | .lit .. | .sproj .. | .oproj .. | .reset .. | .reuse .. =>
       return currentType
     | .box .. | .unbox .. | .isShared .. => unreachable!
@@ -321,7 +324,7 @@ where
     let k ← k.explicitBoxing
     match decl.value with
     | .ctor i args =>
-      if i.isScalar && type.isScalar then
+      if i.isScalar && type.isScalar && !isRes type then
         let decl ← decl.updateValue (.lit (.impureTypeScalarNumLit type i.cidx))
         return code.updateLet! decl k
       else

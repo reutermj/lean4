@@ -976,6 +976,40 @@ static inline void lean_ctor_set_float32(b_lean_obj_arg o, unsigned offset, floa
     *((float*)((uint8_t*)(lean_ctor_obj_cptr(o)) + offset)) = v;
 }
 
+/* A value of an inductive type in which every constructor has at most one field, and that field is
+   an object, as the pair of its tag and its field instead of a pointer to a constructor object.
+   Functions return it in two registers. Bit `i` of `mask` is set if the constructor with tag `i`
+   has a field; a constructor without one is boxed as `lean_box(i)`. */
+typedef struct {
+    lean_object * m_val;
+    size_t        m_tag;
+} lean_res;
+
+static inline lean_res lean_res_mk(size_t tag, lean_obj_arg val) {
+    lean_res r;
+    r.m_val = val;
+    r.m_tag = tag;
+    return r;
+}
+static inline b_lean_obj_res lean_res_val(lean_res r) { return r.m_val; }
+static inline size_t lean_res_tag(lean_res r) { return r.m_tag; }
+
+/* Not inlined: boxing happens where a result reaches code that needs an object, such as a
+   closure, and inlining the allocation into every `_boxed` wrapper costs more code than the call
+   saves. */
+LEAN_EXPORT lean_obj_res lean_res_box(lean_res r, size_t mask);
+LEAN_EXPORT lean_obj_res lean_res_box_borrowed(lean_res r, size_t mask);
+
+static inline lean_res lean_res_unbox(b_lean_obj_arg o) {
+    if (lean_is_scalar(o)) {
+        return lean_res_mk(lean_unbox(o), lean_box(0));
+    } else {
+        lean_object * v = lean_ctor_get(o, 0);
+        lean_inc(v);
+        return lean_res_mk(lean_ptr_tag(o), v);
+    }
+}
+
 /* Closures */
 
 static inline void * lean_closure_fun(lean_object * o) { return lean_to_closure(o)->m_fun; }

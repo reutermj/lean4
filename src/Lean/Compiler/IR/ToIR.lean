@@ -162,15 +162,29 @@ partial def lowerLet (decl : LCNF.LetDecl .impure) (k : LCNF.Code .impure) : M F
       continueLet (.reuse var (lowerCtorInfo i) updateHeader irArgs)
   | .box ty var =>
     withGetFVarValue var fun var => do
-      continueLet (.box (toIRType ty) var)
+      if Compiler.LCNF.ImpureType.isRes ty then
+        aliasOwned var
+      else
+        continueLet (.box (toIRType ty) var)
   | .unbox var =>
     withGetFVarValue var fun var => do
-      continueLet (.unbox var)
+      if Compiler.LCNF.ImpureType.isRes decl.type then
+        aliasOwned var
+      else
+        continueLet (.unbox var)
   | .isShared var =>
     withGetFVarValue var fun var => do
       continueLet (.isShared var)
   | .erased => mkErased ()
 where
+  /--
+  Binds the result of boxing or unboxing a `res` value to the object `var`, with a reference of its
+  own. The interpreter represents a `res` value by its constructor object.
+  -/
+  aliasOwned (var : VarId) : M FnBody := do
+    modify fun s => { s with vars := s.vars.insert decl.fvarId (.var var) }
+    return .inc var 1 true false (← lowerCode k)
+
   mkErased (_ : Unit) : M FnBody := do
     bindErased decl.fvarId
     lowerCode k

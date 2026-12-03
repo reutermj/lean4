@@ -41,7 +41,7 @@ def Lean.Expr.toCType : Expr → String
   | tobject => "lean_object*"
   | erased => "lean_object*"
   | void => "lean_object*"
-  | _ => unreachable!
+  | t => if isRes t then "lean_res" else unreachable!
 
 def Lean.Expr.unboxOpName (t : Expr) : String :=
   match t with
@@ -245,7 +245,11 @@ where
     let env ← getEnv
     -- TODO: we should support simple export names only
     match getExportNameFor? env n with
-    | some (.str .anonymous s) => return s
+    | some (.str .anonymous s) =>
+      -- The exported name keeps the object result (see `emitExportWrapper`).
+      if (← getImpureSignature? n).any (isRes ·.type) then
+        return s ++ "___res"
+      return s
     | some _                   => throwInvalidExportName n
     | none                     => return if n == `main then leanMainFn else getSymbolStem env n
 
@@ -581,7 +585,12 @@ where
       emitCApp3 "lean_ctor_set" targetId i arg; emitLn ";"
 
   emitCtor (info : CtorInfo) (args : Array (Arg .impure)) : EmitM Unit := do
-    if info.size == 0 && info.usize == 0 && info.ssize == 0 then do
+    if isRes decl.type then
+      withEmitAssignment do
+        emit "lean_res_mk("; emit info.cidx; emit ", "
+        if let some arg := args[0]? then emit arg else emit "lean_box(0)"
+        emit ")"
+    else if info.size == 0 && info.usize == 0 && info.ssize == 0 then do
       withEmitAssignment do emitCApp1 "lean_box" info.cidx
     else do
       withEmitAssignment do emitAllocCtor info
@@ -612,7 +621,10 @@ where
 
   emitOproj (i : Nat) (fvarId : FVarId) : EmitM Unit := do
     withEmitAssignment do
-      emitCApp2 "lean_ctor_get" fvarId i
+      if isRes (← getType fvarId) then
+        emitCApp1 "lean_res_val" fvarId
+      else
+        emitCApp2 "lean_ctor_get" fvarId i
 
   emitUproj (i : Nat) (fvarId : FVarId) : EmitM Unit := do
     withEmitAssignment do
@@ -684,11 +696,17 @@ where
 
   emitBox (ty : Expr) (fvarId : FVarId) : EmitM Unit := do
     withEmitAssignment do
-      emitCApp1 ty.boxOpName fvarId
+      if let some mask := resMask? ty then
+        emitCApp2 "lean_res_box_borrowed" fvarId mask
+      else
+        emitCApp1 ty.boxOpName fvarId
 
   emitUnbox (fvarId : FVarId) : EmitM Unit := do
     withEmitAssignment do
-      emitCApp1 decl.type.unboxOpName fvarId
+      if isRes decl.type then
+        emitCApp1 "lean_res_unbox" fvarId
+      else
+        emitCApp1 decl.type.unboxOpName fvarId
 
   emitIsShared (fvarId : FVarId) : EmitM Unit := do
     withEmitAssignment do
@@ -785,6 +803,9 @@ partial def emitBasicBlock (code : Code .impure) : EmitM Unit := do
   | .let decl k =>
     if ← isTailCall code then
       emitTailCall decl
+    else if let some (x, mask, k) ← boxThenRelease? decl k then
+      emit decl.fvarId; emit " = "; emitCApp2 "lean_res_box" x mask; emitLn ";"
+      emitBasicBlock k
     else
       emitLetDecl decl
       emitBasicBlock k
@@ -814,8 +835,25 @@ partial def emitBasicBlock (code : Code .impure) : EmitM Unit := do
   | .jmp fvarId args => emitJmp fvarId args
   | .unreach .. => emitUnreach
 where
+  /--
+  Returns the `res` value `decl` boxes, its mask and the code after it, if that code starts by
+  releasing the value, as a `_boxed` wrapper does. Boxing it then moves its reference into the new
+  object instead of copying it.
+  -/
+  boxThenRelease? (decl : LetDecl .impure) (k : Code .impure) :
+      EmitM (Option (FVarId × Nat × Code .impure)) := do
+    let .box ty x := decl.value | return none
+    let some mask := resMask? ty | return none
+    let .dec y 1 _ _ _ k := k | return none
+    if y != x then return none
+    return some (x, mask, k)
+
   emitInc (fvarId : FVarId) (n : Nat) (check : Bool) : EmitM Unit := do
-    if n == 1 then
+    -- The references of a `res` are those of its field, which may be a scalar.
+    if isRes (← getType fvarId) then
+      let val := s!"lean_res_val({← EmitToString.toEmitString fvarId})"
+      if n == 1 then emitCApp1 "lean_inc" val else emitCApp2 "lean_inc_n" val n
+    else if n == 1 then
       let incFn := if check then "lean_inc" else "lean_inc_ref"
       emitCApp1 incFn fvarId
     else
@@ -826,6 +864,9 @@ where
   emitDec (fvarId : FVarId) (n : Nat) (check : Bool) (objs? : Option Nat) : EmitM Unit := do
     -- Anything else is unsupported at the moment
     assert! n == 1
+    if isRes (← getType fvarId) then
+      emitCApp1 "lean_dec" s!"lean_res_val({← EmitToString.toEmitString fvarId})"; emitLn ";"
+      return
     match objs? with
     | some objs =>
       emitCApp2 "lean_dec_ref_known" fvarId objs
@@ -864,7 +905,9 @@ where
 
   emitTag (fvarId : FVarId) : EmitM Unit := do
     let type ← getType fvarId
-    if type.isObj then do
+    if isRes type then
+      emitCApp1 "lean_res_tag" fvarId
+    else if type.isObj then do
       emitCApp1 "lean_obj_tag" fvarId
     else
       emit fvarId
@@ -967,6 +1010,26 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps }) do
         emitCode code
 
+/--
+Emits the exported name of an exported function returning a `res` value, which C code and Lean code
+that cannot see the function call through an `@[extern]` declaration: it returns the boxed result.
+-/
+def emitExportWrapper (decl : Decl .impure) : EmitM Unit := do
+  let some (.str .anonymous exportName) := getExportNameFor? (← getEnv) decl.name | return
+  let some mask := resMask? decl.type | return
+  let ps := paramsWithoutVoid decl.params
+  emit s!"LEAN_EXPORT lean_object* {exportName}("
+  ps.size.forM fun i _ => do
+    if i > 0 then emit ", "
+    emit ps[i].type.toCType; emit " "; emit ps[i].binderName
+  emitLn ")"
+  withEmitBlock do
+    emit "return lean_res_box("; emitCName decl.name; emit "("
+    ps.size.forM fun i _ => do
+      if i > 0 then emit ", "
+      emit ps[i].binderName
+    emit "), "; emit mask; emitLn ");"
+
 def emitFns : EmitM Unit := do
   (← getLocalDecls).forM go
 where
@@ -974,8 +1037,20 @@ where
     let decl ← decl.internalize (uniqueIdents := true)
     try
       emitDecl decl
+      emitExportWrapper decl
     catch err =>
       throwError m!"{err.toMessageData}\ncompiling:\n{decl.name}"
+
+/--
+Emits a call to the initialization function `fn`, whose `IO` result the module initializer needs
+as an object: a function can be marked as one after it has been compiled to return a `res`.
+-/
+def emitInitFnCall (fn : Name) : EmitM Unit := do
+  match (← getImpureSignature? fn).bind (resMask? ·.type) with
+  | some mask =>
+    emit "lean_res_box("; emitCName fn; emit "(), "; emit mask; emit ")"
+  | none =>
+    emitCName fn; emit "()"
 
 def withErrRet (emitIORes : EmitM Unit) : EmitM Unit := do
   emit "res = "; emitIORes; emitLn ";"
@@ -989,12 +1064,12 @@ def emitDeclInit (decl : Decl .impure) (isBuiltin : Bool) : EmitM Unit := do
   let env ← getEnv
   if (isBuiltin && isIOUnitBuiltinInitFn env decl.name) || isIOUnitInitFn env decl.name then
     withErrRet do
-      emitCName decl.name; emit "()"
+      emitInitFnCall decl.name
     emitLn "lean_dec_ref(res);"
   else if decl.params.isEmpty then
     if let some initFn := (guard isBuiltin *> getBuiltinInitFnNameFor? env decl.name) <|> getInitFnNameFor? env decl.name then
       withErrRet do
-        emitCName initFn; emit "()"
+        emitInitFnCall initFn
       emitCName decl.name
       if decl.type.isScalar then
         emitLn <| " = " ++ decl.type.unboxOpName ++ "(lean_io_result_get_value(res));"

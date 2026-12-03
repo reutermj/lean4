@@ -102,7 +102,9 @@ where
       | .extern .. => return ()
 
   initParams (ps : Array (Param .impure)) : Array (Param .impure) :=
-    ps.map fun p => { p with borrow := p.type.isPossibleRef }
+    -- A `res` join point parameter can receive a value that `explicitBoxing` unboxes from an
+    -- object after this pass, which is owned.
+    ps.map fun p => { p with borrow := p.type.isPossibleRef && !isRes p.type }
 
   initParamsIfNotExported (exported : Bool) (ps : Array (Param .impure)) : Array (Param .impure) :=
     if exported then
@@ -343,7 +345,8 @@ where
     for h : i in 0...args.size do
       let arg := args[i]
       let p := ps[i]!
-      unless p.borrow || p.type.isScalar do ownArg reason arg
+      -- A `res` holds a reference, which an owned parameter consumes.
+      unless p.borrow || (p.type.isScalar && !isRes p.type) do ownArg reason arg
 
   /-- For each args[i], if args[i] is owned, then mark ps[i] as owned.
      We use this action to preserve tail calls. That is, if we have
