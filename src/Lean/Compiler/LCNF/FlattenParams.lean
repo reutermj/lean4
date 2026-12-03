@@ -48,9 +48,20 @@ construction into that path, so it is built once, when the loop ends.
 
 namespace FlattenParams
 
-/-- The structure a parameter of this type would be flattened into: its constructor and fields'
-types, if it is a non-recursive structure that is not already represented by one of its fields. -/
-def structFields? (type : Expr) : CoreM (Option (Name × Nat × Array Expr)) := do
+/-- The structure a parameter would be flattened into. -/
+structure StructInfo where
+  typeName : Name
+  ctorName : Name
+  /-- The number of the type's parameters, erased in the constructor's applications. -/
+  numParams : Nat
+  /-- The fields' mono types; an erased field, such as a proof, gets no parameter of its own. -/
+  fieldTypes : Array Expr
+
+/--
+The structure a parameter of this type would be flattened into, if it is a non-recursive
+structure that is not already represented by one of its fields.
+-/
+def structInfo? (type : Expr) : CoreM (Option StructInfo) := do
   let .const typeName _ := type.getAppFn | return none
   let some (.inductInfo { ctors := [ctorName], isRec := false, numIndices := 0, numParams, .. }) :=
     (← getEnv).find? typeName | return none
@@ -65,72 +76,93 @@ def structFields? (type : Expr) : CoreM (Option (Name × Nat × Array Expr)) := 
       let ctorType ← getOtherDeclBaseType ctorName []
       some <$> (getParamTypes (← instantiateForall ctorType args)).mapM toMonoType
     catch _ => pure none) | return none
-  if fieldTypes.isEmpty then return none
-  return some (ctorName, numParams, fieldTypes)
+  if fieldTypes.all (· == erasedExpr) then return none
+  return some { typeName, ctorName, numParams, fieldTypes }
 
 /--
-Whether running `code` can lead to a call to `self`: directly, through a local function that calls
-it, or by jumping to one of `looping`, the join points that can.
+Whether running `code` can lead to another iteration: a call to a declaration of `block` (the
+function, or another of its mutual block), a jump to or call of one of `looping` (the local join
+points and functions that can), or passing such a local function on.
 -/
-partial def reachesSelf (self : Name) (looping : FVarIdSet) (code : Code .pure) : Bool :=
+partial def reachesLoop (block : NameSet) (looping : FVarIdSet) (code : Code .pure) : Bool :=
   match code with
-  | .let decl k =>
-    (match decl.value with | .const n .. => n == self | _ => false) || reachesSelf self looping k
-  | .fun decl k => reachesSelf self looping decl.value || reachesSelf self looping k
-  | .jp _ k => reachesSelf self looping k
-  | .jmp j _ => looping.contains j
-  | .cases c => c.alts.any fun alt => reachesSelf self looping alt.getCode
+  | .let decl k => loops decl.value || reachesLoop block looping k
+  | .fun _ k | .jp _ k => reachesLoop block looping k
+  | .jmp j args => looping.contains j || args.any isLooping
+  | .cases c => c.alts.any fun alt => reachesLoop block looping alt.getCode
   | .return .. | .unreach .. => false
+where
+  isLooping (arg : Arg .pure) : Bool := match arg with
+    | .fvar y => looping.contains y
+    | _ => false
+  loops (value : LetValue .pure) : Bool := match value with
+    | .const n _ args => block.contains n || args.any isLooping
+    | .fvar f args => looping.contains f || args.any isLooping
+    | _ => false
 
-/-- The join points declared in `code` whose bodies can lead to a call to `self`. -/
-partial def loopingJps (self : Name) (code : Code .pure) (acc : FVarIdSet := {}) : FVarIdSet :=
+/--
+The local join points and functions declared in `code` whose bodies can lead to another iteration.
+A body can only refer to join points and functions declared before it, so when one is visited,
+`acc` holds every earlier one that loops.
+-/
+partial def loopingLocals (block : NameSet) (code : Code .pure) (acc : FVarIdSet := {}) :
+    FVarIdSet :=
   match code with
-  | .let _ k => loopingJps self k acc
-  | .fun decl k => loopingJps self k (loopingJps self decl.value acc)
-  -- A join point's body can only jump to join points declared before it, so `acc` already holds
-  -- every one it can reach.
-  | .jp decl k =>
-    let acc := loopingJps self decl.value acc
-    let acc := if reachesSelf self acc decl.value then acc.insert decl.fvarId else acc
-    loopingJps self k acc
-  | .cases c => c.alts.foldl (fun acc alt => loopingJps self alt.getCode acc) acc
+  | .let _ k => loopingLocals block k acc
+  | .fun decl k | .jp decl k =>
+    let acc := loopingLocals block decl.value acc
+    let acc := if reachesLoop block acc decl.value then acc.insert decl.fvarId else acc
+    loopingLocals block k acc
+  | .cases c => c.alts.foldl (fun acc alt => loopingLocals block alt.getCode acc) acc
   | .jmp .. | .return .. | .unreach .. => acc
 
+structure UseCtx where
+  self : Name
+  block : NameSet
+  looping : FVarIdSet
+  /-- The parameter and its index. -/
+  x : FVarId
+  idx : Nat
+
 /--
-Whether `x` is used in `code` only where flattening it saves work or costs nothing, and whether
-`code` calls `self` at all. Where it loops, `x` may only be the discriminant of a `cases`, the
-structure of a projection, or an argument of a call to `self` (which the worker rewrites). On a
-path that cannot reach a call to `self`, such as the one where a loop returns its state, it may be
-used in any way: the worker rebuilds it from its fields there, once, after the loop. Inside a local
-function it may only be taken apart, since where that function is called is not tracked.
+Whether the parameter `x` is used in `code` only where flattening it saves work or costs nothing,
+and whether `code` calls `self` (recorded in the state). Wherever the code can loop again, `x` may
+only be the discriminant of a `cases`, the structure of a projection, or the argument `idx` of a
+call to `self`, which the worker passes as fields. Any other use is allowed only on a path that
+cannot loop again, such as the one where a loop returns its state: the worker rebuilds the
+structure there, once. Inside a local function `x` may only be taken apart, since where that
+function is called is not tracked.
 -/
-partial def usedWhereFlatteningPays (self : Name) (looping : FVarIdSet) (x : FVarId)
-    (code : Code .pure) (inFun := false) : StateT Bool CompilerM Bool := do
+partial def usedWhereFlatteningPays (ctx : UseCtx) (code : Code .pure) (inFun := false) :
+    StateT Bool CompilerM Bool := do
   let mentions (arg : Arg .pure) : Bool := match arg with
-    | .fvar y => y == x
+    | .fvar y => y == ctx.x
     | _ => false
-  -- A use of `x` other than taking it apart, followed by `rest`.
-  let exitUse (rest : Code .pure) : Bool := !inFun && !reachesSelf self looping rest
+  -- A use of `x` other than taking it apart, in `here`, which must not be able to loop again.
+  let exitUse (here : Code .pure) : Bool := !inFun && !reachesLoop ctx.block ctx.looping here
   match code with
   | .let decl k =>
     let ok := match decl.value with
-      | .proj _ _ _ | .erased | .lit .. => true
+      | .proj .. | .erased | .lit .. => true
       | .const n _ args =>
-        if n == self then true
-        else !args.any mentions || exitUse k
-      | .fvar f args => (f != x && !args.any mentions) || exitUse k
+        if n == ctx.self && ctx.idx < args.size then
+          -- Passing `x` on unchanged in another position would rebuild it on every iteration.
+          (args.mapIdx fun i a => i == ctx.idx || !mentions a).all id
+        else
+          !args.any mentions || exitUse code
+      | .fvar f args => (f != ctx.x && !args.any mentions) || exitUse code
     if let .const n .. := decl.value then
-      if n == self then set true
-    if ok then usedWhereFlatteningPays self looping x k inFun else return false
+      if n == ctx.self then set true
+    if ok then usedWhereFlatteningPays ctx k inFun else return false
   | .fun decl k =>
-    return (← usedWhereFlatteningPays self looping x decl.value (inFun := true)) &&
-      (← usedWhereFlatteningPays self looping x k inFun)
+    return (← usedWhereFlatteningPays ctx decl.value (inFun := true)) &&
+      (← usedWhereFlatteningPays ctx k inFun)
   | .jp decl k =>
-    return (← usedWhereFlatteningPays self looping x decl.value inFun) &&
-      (← usedWhereFlatteningPays self looping x k inFun)
-  | .cases c => c.alts.allM fun alt => usedWhereFlatteningPays self looping x alt.getCode inFun
-  | .jmp j args => return !args.any mentions || (!inFun && !looping.contains j)
-  | .return y => return y != x || !inFun
+    return (← usedWhereFlatteningPays ctx decl.value inFun) &&
+      (← usedWhereFlatteningPays ctx k inFun)
+  | .cases c => c.alts.allM fun alt => usedWhereFlatteningPays ctx alt.getCode inFun
+  | .jmp _ args => return !args.any mentions || exitUse code
+  | .return y => return y != ctx.x || !inFun
   | .unreach _ => return true
 
 /--
@@ -156,69 +188,140 @@ partial def rebuiltForSelf (self : Name) (idx : Nat) (ctorName : Name) (code : C
 structure Context where
   self : Name
   worker : Name
-  /-- The index of the flattened parameter, its structure and its fields' types. -/
   idx : Nat
-  typeName : Name
-  fieldTypes : Array Expr
+  info : StructInfo
+  /-- The flattened parameter, and its type. -/
+  x : FVarId
+  xType : Expr
+  /-- The worker's parameters for the fields, `none` for an erased field. -/
+  fieldParams : Array (Option FVarId)
 
 abbrev FlattenM := ReaderT Context CompilerM
 
-/-- Projects the fields of `arg`, a value of the flattened structure, into new `let`s. -/
+/-- Projects the non-erased fields of `arg`, a value of the flattened structure, into new `let`s. -/
 def projectFields (arg : Arg .pure) : FlattenM (Array (LetDecl .pure) × Array (Arg .pure)) := do
   let ctx ← read
+  let kept := (ctx.info.fieldTypes.mapIdx fun i ty => (i, ty)).filter (·.2 != erasedExpr)
   match arg with
   | .fvar y =>
-    let decls ← ctx.fieldTypes.mapIdxM fun i ty => mkLetDecl `_flat ty (.proj ctx.typeName i y)
+    let decls ← kept.mapM fun (i, ty) => mkLetDecl `_flat ty (.proj ctx.info.typeName i y)
     return (decls, decls.map (Arg.fvar ·.fvarId))
-  | _ => return (#[], ctx.fieldTypes.map fun _ => .erased)
+  | _ => return (#[], kept.map fun _ => .erased)
 
-/-- Rewrites full calls to `self` into calls to the worker, passing the fields. -/
+/-- The flattened structure, built from the worker's field parameters. -/
+def rebuiltValue : FlattenM (LetValue .pure) := do
+  let ctx ← read
+  let fields := ctx.fieldParams.map fun p? => match p? with
+    | some p => Arg.fvar p
+    | none => .erased
+  return .const ctx.info.ctorName [] ((Array.replicate ctx.info.numParams .erased) ++ fields)
+
+/-- A new `let` rebuilding the flattened structure from the worker's field parameters. -/
+def rebuild : FlattenM (LetDecl .pure) := do
+  mkLetDecl `_flat (← read).xType (← rebuiltValue)
+
+/--
+Rewrites `code`, the worker's body: full calls to `self` become calls to the worker passing the
+fields, and each use of the flattened parameter other than taking it apart, which
+`usedWhereFlatteningPays` only allows where the code cannot loop again, gets its own rebuilt
+structure. The parameter itself is then only taken apart, so the structure rebuilt at the worker's
+entry is dead once `simp` resolves the projections.
+-/
 partial def rewrite (code : Code .pure) : FlattenM (Code .pure) := do
   let ctx ← read
+  let mentions (arg : Arg .pure) : Bool := match arg with
+    | .fvar y => y == ctx.x
+    | _ => false
+  let substArgs (args : Array (Arg .pure)) (y : FVarId) : Array (Arg .pure) :=
+    args.map fun a => if mentions a then .fvar y else a
   match code with
   | .let decl k =>
-    let .const n _ args := decl.value | return code.updateLet! decl (← rewrite k)
-    unless n == ctx.self && ctx.idx < args.size do return code.updateLet! decl (← rewrite k)
-    let (projs, fields) ← projectFields args[ctx.idx]!
-    let args := args[*...ctx.idx].toArray ++ fields ++ args[ctx.idx + 1...*].toArray
-    let decl ← decl.updateValue (.const ctx.worker [] args)
-    return projs.foldr (init := code.updateLet! decl (← rewrite k)) fun p c => .let p c
+    match decl.value with
+    | .const n us args =>
+      if n == ctx.self && ctx.idx < args.size then
+        let (projs, fields) ← projectFields args[ctx.idx]!
+        let args := args[*...ctx.idx].toArray ++ fields ++ args[ctx.idx + 1...*].toArray
+        let decl ← decl.updateValue (.const ctx.worker [] args)
+        return projs.foldr (init := code.updateLet! decl (← rewrite k)) fun p c => .let p c
+      else if args.any mentions then
+        let r ← rebuild
+        let decl ← decl.updateValue (.const n us (substArgs args r.fvarId))
+        return .let r (code.updateLet! decl (← rewrite k))
+      else
+        return code.updateLet! decl (← rewrite k)
+    | .fvar f args =>
+      if args.any mentions then
+        let r ← rebuild
+        let decl ← decl.updateValue (.fvar f (substArgs args r.fvarId))
+        return .let r (code.updateLet! decl (← rewrite k))
+      else
+        return code.updateLet! decl (← rewrite k)
+    | _ => return code.updateLet! decl (← rewrite k)
   | .fun decl k | .jp decl k =>
     let decl ← decl.updateValue (← rewrite decl.value)
     return code.updateFun! decl (← rewrite k)
   | .cases c =>
     let alts ← c.alts.mapMonoM fun alt => return alt.updateCode (← rewrite alt.getCode)
     return code.updateAlts! alts
-  | .unreach .. | .jmp .. | .return .. => return code
+  | .jmp j args =>
+    if args.any mentions then
+      let r ← rebuild
+      return .let r (.jmp j (substArgs args r.fvarId))
+    else
+      return code
+  | .return y =>
+    if y == ctx.x then
+      let r ← rebuild
+      return .let r (.return r.fvarId)
+    else
+      return code
+  | .unreach .. => return code
 
 end FlattenParams
 
 open FlattenParams Internalize
 
-def Decl.flattenParams (decl : Decl .pure) : CompilerM (Array (Decl .pure)) := do
-  let .code code := decl.value | return #[decl]
-  -- The first parameter that qualifies; the pass flattens a further one in its next round.
+/--
+Flattens the first parameter of `decl` that qualifies (a further one in the pass's next round),
+returning the worker and the wrapper, or `none`. `block` holds the names of the declarations
+compiled together with `decl`, which may call each other.
+-/
+def Decl.flattenParams? (decl : Decl .pure) (block : NameSet) :
+    CompilerM (Option (Decl .pure × Decl .pure)) := do
+  let .code code := decl.value | return none
+  let looping := loopingLocals block code
   for h : idx in *...decl.params.size do
     let p := decl.params[idx]
-    let some (ctorName, numParams, fieldTypes) ← structFields? p.type | continue
-    let looping := loopingJps decl.name code
-    let (ok, recursive) ← (usedWhereFlatteningPays decl.name looping p.fvarId code).run false
+    let some info ← structInfo? p.type | continue
+    let useCtx := { self := decl.name, block, looping, x := p.fvarId, idx }
+    let (ok, recursive) ← (usedWhereFlatteningPays useCtx code).run false
     unless ok && recursive do continue
-    unless ← rebuiltForSelf decl.name idx ctorName code do continue
-    let .const typeName _ := p.type.getAppFn | continue
+    unless ← rebuiltForSelf decl.name idx info.ctorName code do continue
     let worker := decl.name ++ `_flat
     trace[Compiler.flattenParams] "{decl.name}: flattening {p.binderName}"
-    let ctx := { self := decl.name, worker, idx, typeName, fieldTypes }
-    -- The worker: the fields as parameters, the structure rebuilt from them at entry.
-    let fieldParams ← fieldTypes.mapIdxM fun i ty => mkParam (p.binderName.appendIndexAfter i) ty false
-    let rebuilt : LetDecl .pure := ⟨p.fvarId, p.binderName, p.type,
-      .const ctorName [] ((Array.replicate numParams .erased) ++ fieldParams.map (·.toArg))⟩
-    modifyLCtx fun lctx => lctx.addLetDecl rebuilt
+    -- The worker takes the fields as parameters.
+    let mut fieldParams := #[]
+    let mut workerFieldParams := #[]
+    for h : i in *...info.fieldTypes.size do
+      let ty := info.fieldTypes[i]
+      if ty == erasedExpr then
+        fieldParams := fieldParams.push none
+      else
+        let fp ← mkParam (p.binderName.appendIndexAfter i) ty false
+        fieldParams := fieldParams.push (some fp.fvarId)
+        workerFieldParams := workerFieldParams.push fp
+    let ctx := { self := decl.name, worker, idx, info, x := p.fvarId, xType := p.type, fieldParams }
+    /- The worker rebuilds the structure at its entry, binding it to the parameter's own `FVarId`,
+    so that the body, which only takes it apart there, needs no substitution; `simp` then resolves
+    those projections and `cases` and the rebuilt structure is dead. -/
+    let entry : LetDecl .pure := ⟨p.fvarId, p.binderName, p.type, ← rebuiltValue.run ctx⟩
+    modifyLCtx fun lctx => lctx.addLetDecl entry
     let body ← (rewrite code).run ctx
-    let params := decl.params[*...idx].toArray ++ fieldParams ++ decl.params[idx + 1...*].toArray
+    let params := decl.params[*...idx].toArray ++ workerFieldParams ++
+      decl.params[idx + 1...*].toArray
     let type ← mkForallParams params (← code.inferType)
     let workerDecl := { decl with name := worker, levelParams := [], type, params,
-                                  value := .code (.let rebuilt body) }
+                                  value := .code (.let entry body) }
     workerDecl.saveMono
     -- The wrapper: the original signature, projecting the fields for the worker.
     let wrapper : InternalizeM .pure (Decl .pure) := do
@@ -232,9 +335,8 @@ def Decl.flattenParams (decl : Decl .pure) : CompilerM (Array (Decl .pure)) := d
                               recursive := false }
       decl.saveMono
       return decl
-    let wrapperDecl ← wrapper |>.run' {}
-    return #[workerDecl, wrapperDecl]
-  return #[decl]
+    return some (workerDecl, ← wrapper |>.run' {})
+  return none
 
 /-- Rounds of flattening, each a structure deeper: enough for a loop over a dozen variables. -/
 def maxRounds : Nat := 12
@@ -245,6 +347,7 @@ def flattenParams : Pass where
   name := `flattenParams
   run := fun decls => do
     unless (← getConfig).flattenParams do return decls
+    let mut block : NameSet := decls.foldl (·.insert ·.name) {}
     let mut done := #[]
     let mut todo := decls
     /- A loop over several variables has a nested state, `(a, (b, c))`, whose inner structure only
@@ -254,13 +357,14 @@ def flattenParams : Pass where
       if todo.isEmpty then break
       let mut next := #[]
       for decl in todo do
-        match ← decl.flattenParams with
-        | #[worker, wrapper] =>
+        match ← decl.flattenParams? block with
+        | some (worker, wrapper) =>
           done := done.push wrapper
+          block := block.insert worker.name
           let worker ← worker.simp {}
           worker.saveMono
           next := next.push worker
-        | out => done := done ++ out
+        | none => done := done.push decl
       todo := next
     return done ++ todo
 
