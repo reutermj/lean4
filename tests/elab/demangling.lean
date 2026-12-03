@@ -263,6 +263,10 @@ private def checkRoundTrip (label : String) (parts : List (String ⊕ Nat)) : IO
   checkSome "impl" (demangleSymbol (name.mangle "l_")) "foo [impl]"
 
 #eval do
+  let name := mkName [.inl "foo", .inl "_flat"]
+  checkSome "flat" (demangleSymbol (name.mangle "l_")) "foo [flat]"
+
+#eval do
   let name := mkName [.inl "foo", .inl "_lam", .inr 0]
   checkSome "lambda separate" (demangleSymbol (name.mangle "l_")) "foo [λ]"
 

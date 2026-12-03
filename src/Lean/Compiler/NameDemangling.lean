@@ -44,6 +44,7 @@ name, indicating *how* the function was derived from the source definition:
 * `[λ]` — lambda-lifted closure (`_lam_N`, `_lambda_N`, `_elam_N`)
 * `[jp]` — join point (`_jp_N`)
 * `[closed]` — extracted closed subterm (`_closed_N`)
+* `[flat]` — worker taking a structure parameter's fields separately (`_flat`)
 * `[private]` — private (module-scoped) definition (`_private.Module.0.` prefix)
 
 Multiple flags are comma-separated: `Lean.Meta.Simp.simpLambda [boxed, λ]`.
@@ -99,6 +100,7 @@ def matchSuffix (c : NamePart) : Option String :=
     else if s == "_lam" || s == "_lambda" || s == "_elam" then some "λ"
     else if s == "_jp" then some "jp"
     else if s == "_closed" then some "closed"
+    else if s == "_flat" then some "flat"
     else if (dropPrefix? s "_lam_").any isAllDigits then some "λ"
     else if (dropPrefix? s "_elam_").any isAllDigits then some "λ"
     else none
