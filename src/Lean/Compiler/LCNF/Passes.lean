@@ -9,6 +9,7 @@ prelude
 public import Lean.Compiler.LCNF.PullLetDecls
 public import Lean.Compiler.LCNF.CSE
 public import Lean.Compiler.LCNF.JoinPoints
+public import Lean.Compiler.LCNF.FlattenParams
 public import Lean.Compiler.LCNF.Specialize
 public import Lean.Compiler.LCNF.ToMono
 public import Lean.Compiler.LCNF.LambdaLifting
@@ -126,6 +127,7 @@ def builtinPassManager : PassManager := {
     extendJoinPointContext (phase := .mono) (occurrence := 0),
     floatLetIn (phase := .mono) (occurrence := 1),
     reduceArity,
+    flattenParams,
     commonJoinPointArgs,
     simp (occurrence := 4) (phase := .mono),
     floatLetIn (phase := .mono) (occurrence := 2),

@@ -52,6 +52,8 @@ structure ConfigOptions where
   Turn a local function whose calls all pass their result to the same join point into a join point.
   -/
   contify : Bool := true
+  /-- Pass the fields of a recursive function's structure parameters separately. -/
+  flattenParams : Bool := true
   deriving Inhabited
 
 register_builtin_option compiler.small : Nat := {
@@ -94,6 +96,11 @@ register_builtin_option compiler.contify : Bool := {
   descr    := "(compiler) turn local functions whose calls all continue with the same join point into join points"
 }
 
+register_builtin_option compiler.flattenParams : Bool := {
+  defValue := true
+  descr    := "(compiler) pass the fields of a recursive function's structure parameters as separate parameters"
+}
+
 def toConfigOptions (opts : Options) : ConfigOptions := {
   smallThreshold := compiler.small.get opts
   maxRecInline   := compiler.maxRecInline.get opts
@@ -103,6 +110,7 @@ def toConfigOptions (opts : Options) : ConfigOptions := {
   maxRecSpecialize := compiler.maxRecSpecialize.get opts
   resetReuse := compiler.reuse.get opts
   contify := compiler.contify.get opts
+  flattenParams := compiler.flattenParams.get opts
 }
 
 end Lean.Compiler.LCNF
