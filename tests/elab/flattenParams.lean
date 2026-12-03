@@ -1,0 +1,164 @@
+/-!
+Parameter flattening: a recursive function whose structure parameter is only taken apart where it
+can loop again gets a worker taking the structure's fields. Where the structure is used whole on a
+path out of the loop, it is rebuilt there, once.
+-/
+
+set_option trace.Compiler.saveMono true
+
+-- A loop over an array returning its whole state when it ends.
+/--
+trace: [Compiler.saveMono] size: 21
+    def _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.minMax.spec_0._flat as sz i b_0 b_1 : Prod UInt64
+      UInt64 :=
+      jp _jp.1 _y.2 _y.3 : Prod UInt64 UInt64 :=
+        let _x.4 := 1;
+        let _x.5 := USize.add i _x.4;
+        let _x.6 := _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.minMax.spec_0._flat as sz _x.5 _y.2 _y.3;
+        return _x.6;
+      let _x.7 := USize.decLt i sz;
+      cases _x.7 : Prod UInt64 UInt64
+      | Bool.false =>
+        let _flat := Prod.mk ◾ ◾ b_0 b_1;
+        return _flat
+      | Bool.true =>
+        let a := Array.uget ◾ as i ◾;
+        jp _jp.8 _y.9 : Prod UInt64 UInt64 :=
+          let _x.10 := UInt64.decLe b_1 a;
+          cases _x.10 : Prod UInt64 UInt64
+          | Bool.false =>
+            goto _jp.1 _y.9 b_1
+          | Bool.true =>
+            goto _jp.1 _y.9 a;
+        let _x.11 := UInt64.decLe b_0 a;
+        cases _x.11 : Prod UInt64 UInt64
+        | Bool.false =>
+          goto _jp.8 a
+        | Bool.true =>
+          goto _jp.8 b_0
+[Compiler.saveMono] size: 8
+    def minMax xs : Prod UInt64 UInt64 :=
+      let lo := 18446744073709551615;
+      let hi := 0;
+      let sz := Array.usize ◾ xs;
+      let _x.1 := 0;
+      let _x.2 := _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.minMax.spec_0._flat xs sz _x.1 lo hi;
+      cases _x.2 : Prod UInt64 UInt64
+      | Prod.mk fst snd =>
+        let _x.3 := Prod.mk ◾ ◾ fst snd;
+        return _x.3
+[Compiler.saveMono] size: 3
+    def _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.minMax.spec_0 as sz i b : Prod UInt64 UInt64 :=
+      let _flat := b # 0;
+      let _flat := b # 1;
+      let _x.1 := _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.minMax.spec_0._flat as sz i _flat _flat;
+      return _x.1
+-/
+#guard_msgs in
+def minMax (xs : Array UInt64) : UInt64 × UInt64 := Id.run do
+  let mut lo : UInt64 := 0xFFFFFFFFFFFFFFFF
+  let mut hi : UInt64 := 0
+  for x in xs do
+    lo := min lo x
+    hi := max hi x
+  return (lo, hi)
+
+-- The state returned on two paths out of the loop: each rebuilds it, the loop does not.
+/--
+trace: [Compiler.saveMono] size: 16
+    def twoExits._flat i s_0 s_1 : Prod Nat Nat :=
+      let zero := 0;
+      let isZero := Nat.decEq i zero;
+      cases isZero : Prod Nat Nat
+      | Bool.true =>
+        let _flat := Prod.mk ◾ ◾ s_0 s_1;
+        return _flat
+      | Bool.false =>
+        let _x.1 := 100;
+        let _x.2 := Nat.decLt _x.1 s_0;
+        cases _x.2 : Prod Nat Nat
+        | Bool.false =>
+          let one := 1;
+          let n.3 := Nat.sub i one;
+          let _x.4 := Nat.add s_0 s_1;
+          let _x.5 := twoExits._flat n.3 s_1 _x.4;
+          return _x.5
+        | Bool.true =>
+          let _flat := Prod.mk ◾ ◾ s_0 s_1;
+          return _flat
+[Compiler.saveMono] size: 3
+    def twoExits i s : Prod Nat Nat :=
+      let _flat := s # 0;
+      let _flat := s # 1;
+      let _x.1 := twoExits._flat i _flat _flat;
+      return _x.1
+-/
+#guard_msgs in
+def twoExits (i : Nat) (s : Nat × Nat) : Nat × Nat :=
+  match i with
+  | 0 => s
+  | i + 1 => if s.1 > 100 then s else twoExits i (s.2, s.1 + s.2)
+
+-- Passing the state on to another function of the mutual block would rebuild it on every call,
+-- so it is not flattened.
+/--
+trace: [Compiler.saveMono] size: 17
+    def oddSteps i s : Nat :=
+      let zero := 0;
+      let isZero := Nat.decEq i zero;
+      cases isZero : Nat
+      | Bool.true =>
+        cases s : Nat
+        | Prod.mk fst snd =>
+          let _x.1 := Nat.mul fst snd;
+          return _x.1
+      | Bool.false =>
+        cases s : Nat
+        | Prod.mk fst snd =>
+          let one := 1;
+          let n.2 := Nat.sub i one;
+          let _x.3 := 2;
+          let _x.4 := Nat.add fst _x.3;
+          let _x.5 := Nat.add snd one;
+          let _x.6 := Prod.mk ◾ ◾ _x.4 _x.5;
+          let _x.7 := evenSteps n.2 _x.6;
+          return _x.7
+[Compiler.saveMono] size: 22
+    def evenSteps i s : Nat :=
+      let zero := 0;
+      let isZero := Nat.decEq i zero;
+      cases isZero : Nat
+      | Bool.true =>
+        cases s : Nat
+        | Prod.mk fst snd =>
+          let _x.1 := Nat.add fst snd;
+          return _x.1
+      | Bool.false =>
+        cases s : Nat
+        | Prod.mk fst snd =>
+          let one := 1;
+          let n.2 := Nat.sub i one;
+          let _x.3 := 3;
+          let _x.4 := Nat.mod fst _x.3;
+          let _x.5 := Nat.decEq _x.4 zero;
+          cases _x.5 : Nat
+          | Bool.false =>
+            let _x.6 := Nat.add fst one;
+            let _x.7 := Prod.mk ◾ ◾ _x.6 snd;
+            let _x.8 := evenSteps n.2 _x.7;
+            return _x.8
+          | Bool.true =>
+            let _x.9 := oddSteps n.2 s;
+            return _x.9
+-/
+#guard_msgs in
+mutual
+def evenSteps (i : Nat) (s : Nat × Nat) : Nat :=
+  match i with
+  | 0 => s.1 + s.2
+  | i + 1 => if s.1 % 3 == 0 then oddSteps i s else evenSteps i (s.1 + 1, s.2)
+def oddSteps (i : Nat) (s : Nat × Nat) : Nat :=
+  match i with
+  | 0 => s.1 * s.2
+  | i + 1 => evenSteps i (s.1 + 2, s.2 + 1)
+end

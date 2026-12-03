@@ -83,6 +83,36 @@ def firstRepeat (xs : List Nat) : Option (Nat × Nat) := Id.run do
     i := i + 1
   return none
 
+/-- The whole state returned on two different paths out of the loop. -/
+def twoExits (i : Nat) (s : Nat × Nat) : Nat × Nat :=
+  match i with
+  | 0 => s
+  | i + 1 => if s.1 > 100 then s else twoExits i (s.2, s.1 + s.2)
+
+mutual
+/-- Mutual recursion passing the state on: not flattened, as each call would rebuild it. -/
+def evenSteps (i : Nat) (s : Nat × Nat) : Nat :=
+  match i with
+  | 0 => s.1 + s.2
+  | i + 1 => if s.1 % 3 == 0 then oddSteps i s else evenSteps i (s.1 + 1, s.2)
+def oddSteps (i : Nat) (s : Nat × Nat) : Nat :=
+  match i with
+  | 0 => s.1 * s.2
+  | i + 1 => evenSteps i (s.1 + 2, s.2 + 1)
+end
+
+/-- State carrying a proof, which gets no parameter of its own. -/
+structure Bounded where
+  n : Nat
+  h : n < 1000
+  tag : UInt8
+
+def countUp (i : Nat) (b : Bounded) : Nat :=
+  match i with
+  | 0 => b.n + b.tag.toNat
+  | i + 1 =>
+    if h : b.n + 1 < 1000 then countUp i ⟨b.n + 1, h, b.tag + 1⟩ else countUp i b
+
 def main : IO Unit := do
   IO.println (collatzSteps 27)
   IO.println (minMax #[5, 3, 9, 1, 7])
@@ -93,3 +123,7 @@ def main : IO Unit := do
   IO.println (labelled ["a", "bbb", "cc"])
   IO.println (firstRepeat [1, 2, 2, 3])
   IO.println (firstRepeat [1, 2, 3])
+  IO.println (twoExits 20 (1, 1))
+  IO.println (twoExits 3 (1, 1))
+  IO.println (evenSteps 25 (1, 1))
+  IO.println (countUp 50 ⟨990, by decide, 3⟩)

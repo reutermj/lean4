@@ -7,46 +7,50 @@ loop body; without contification each iteration allocates the `ForInStep` they r
 set_option trace.Compiler.saveMono true
 
 /--
-trace: [Compiler.saveMono] size: 24
-    def _private.Init.While.0.repeatM.erased._at_.collatzSteps.spec_0._redArg a : Prod UInt64 UInt64 :=
-      cases a : Prod UInt64 UInt64
-      | Prod.mk fst snd =>
-        let _x.1 := 1;
-        jp _jp.2 x : Prod UInt64 UInt64 :=
-          let _x.3 := UInt64.add snd _x.1;
-          let _x.4 := Prod.mk ◾ ◾ x _x.3;
-          let _x.5 := _private.Init.While.0.repeatM.erased._at_.collatzSteps.spec_0._redArg _x.4;
-          return _x.5;
-        let _x.6 := UInt64.decEq fst _x.1;
-        cases _x.6 : Prod UInt64 UInt64
+trace: [Compiler.saveMono] size: 21
+    def _private.Init.While.0.repeatM.erased._at_.collatzSteps.spec_0._redArg._flat a_0 a_1 : Prod UInt64 UInt64 :=
+      let _x.1 := 1;
+      jp _jp.2 x : Prod UInt64 UInt64 :=
+        let _x.3 := UInt64.add a_1 _x.1;
+        let _x.4 := _private.Init.While.0.repeatM.erased._at_.collatzSteps.spec_0._redArg._flat x _x.3;
+        return _x.4;
+      let _x.5 := UInt64.decEq a_0 _x.1;
+      cases _x.5 : Prod UInt64 UInt64
+      | Bool.false =>
+        let steps := 0;
+        let _x.6 := 2;
+        let _x.7 := UInt64.mod a_0 _x.6;
+        let _x.8 := UInt64.decEq _x.7 steps;
+        cases _x.8 : Prod UInt64 UInt64
         | Bool.false =>
-          let steps := 0;
-          let _x.7 := 2;
-          let _x.8 := UInt64.mod fst _x.7;
-          let _x.9 := UInt64.decEq _x.8 steps;
-          cases _x.9 : Prod UInt64 UInt64
-          | Bool.false =>
-            let _x.10 := 3;
-            let _x.11 := UInt64.mul _x.10 fst;
-            let _x.12 := UInt64.add _x.11 _x.1;
-            goto _jp.2 _x.12
-          | Bool.true =>
-            let _x.13 := UInt64.shiftRight fst _x.1;
-            goto _jp.2 _x.13
+          let _x.9 := 3;
+          let _x.10 := UInt64.mul _x.9 a_0;
+          let _x.11 := UInt64.add _x.10 _x.1;
+          goto _jp.2 _x.11
         | Bool.true =>
-          let _x.14 := Prod.mk ◾ ◾ fst snd;
-          return _x.14
-[Compiler.saveMono] size: 5
+          let _x.12 := UInt64.shiftRight a_0 _x.1;
+          goto _jp.2 _x.12
+      | Bool.true =>
+        let _x.13 := Prod.mk ◾ ◾ a_0 a_1;
+        return _x.13
+[Compiler.saveMono] size: 4
     def collatzSteps n : UInt64 :=
       let steps := 0;
-      let _x.1 := Prod.mk ◾ ◾ n steps;
-      let _x.2 := _private.Init.While.0.repeatM.erased._at_.collatzSteps.spec_0._redArg _x.1;
-      cases _x.2 : lcAny
+      let _x.1 := _private.Init.While.0.repeatM.erased._at_.collatzSteps.spec_0._redArg._flat n steps;
+      cases _x.1 : lcAny
       | Prod.mk fst snd =>
         return snd
-[Compiler.saveMono] size: 1
+[Compiler.saveMono] size: 3
+    def _private.Init.While.0.repeatM.erased._at_.collatzSteps.spec_0._redArg a : Prod UInt64 UInt64 :=
+      let _flat := a # 0;
+      let _flat := a # 1;
+      let _x.1 := _private.Init.While.0.repeatM.erased._at_.collatzSteps.spec_0._redArg._flat _flat _flat;
+      return _x.1
+[Compiler.saveMono] size: 3
     def _private.Init.While.0.repeatM.erased._at_.collatzSteps.spec_0 inst.1 a : Prod UInt64 UInt64 :=
-      let _x.2 := _private.Init.While.0.repeatM.erased._at_.collatzSteps.spec_0._redArg a;
+      let _flat := a # 0;
+      let _flat := a # 1;
+      let _x.2 := _private.Init.While.0.repeatM.erased._at_.collatzSteps.spec_0._redArg._flat _flat _flat;
       return _x.2
 -/
 #guard_msgs in
