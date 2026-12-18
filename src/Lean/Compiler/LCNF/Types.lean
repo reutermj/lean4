@@ -447,6 +447,31 @@ to be passed around etc. at this point in the pipeline.
 def void : Expr := .const ``lcVoid []
 
 /--
+`res mask` is a value of an inductive type in which every constructor has at most one field, and
+that field is an object. Instead of a pointer to a constructor object, the value is the pair of its
+tag and its field. In C, this is a `lean_res`, which functions return in two registers (see
+`UnboxResults`).
+
+Bit `i` of `mask` is set if the constructor with tag `i` has a field. A constructor without a field
+is boxed as `lean_box(i)`.
+
+A `res` is boxed and unboxed like a scalar. Unlike a scalar, it holds a reference, so reference
+counting treats it like a `tobject`: the references of its field are those of the constructor
+object it stands for.
+-/
+@[inline, expose]
+def res (mask : Nat) : Expr := .app (.const `res []) (.lit (.natVal mask))
+
+/-- The mask of a `res` type. -/
+def resMask? : Expr → Option Nat
+  | .app (.const `res []) (.lit (.natVal mask)) => some mask
+  | _ => none
+
+/-- Whether the type is a `res`. -/
+def isRes (type : Expr) : Bool :=
+  (resMask? type).isSome
+
+/--
 Whether the type is a scalar as opposed to a pointer (or a value disguised as a pointer).
 -/
 def Lean.Expr.isScalar : Expr → Bool
@@ -457,7 +482,7 @@ def Lean.Expr.isScalar : Expr → Bool
   | ImpureType.uint32   => true
   | ImpureType.uint64   => true
   | ImpureType.usize    => true
-  | _        => false
+  | e => isRes e
 
 /--
 Whether the type is an object which is to say a pointer or a value disguised as a pointer.
@@ -474,7 +499,7 @@ Whether the type might be an actual pointer (crucially this excludes `tagged`).
 -/
 def Lean.Expr.isPossibleRef : Expr → Bool
   | ImpureType.object | ImpureType.tobject => true
-  | _ => false
+  | e => isRes e
 
 /--
 Whether the type is a pointer for sure.

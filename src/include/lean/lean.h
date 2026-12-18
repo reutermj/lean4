@@ -990,6 +990,40 @@ static inline void lean_ctor_set_float32(b_lean_obj_arg o, unsigned offset, floa
     *((float*)((uint8_t*)(lean_ctor_obj_cptr(o)) + offset)) = v;
 }
 
+/* A value of an inductive type in which every constructor has at most one field, and that field is
+   an object, as the pair of its tag and its field instead of a pointer to a constructor object.
+   Functions return it in two registers. Bit `i` of `mask` is set if the constructor with tag `i`
+   has a field; a constructor without one is boxed as `lean_box(i)`. */
+typedef struct {
+    lean_object * m_val;
+    size_t        m_tag;
+} lean_res;
+
+static inline lean_res lean_res_mk(size_t tag, lean_obj_arg val) {
+    lean_res r;
+    r.m_val = val;
+    r.m_tag = tag;
+    return r;
+}
+static inline b_lean_obj_res lean_res_val(lean_res r) { return r.m_val; }
+static inline size_t lean_res_tag(lean_res r) { return r.m_tag; }
+
+/* Not inlined: boxing happens where a result reaches code that needs an object, such as a
+   closure, and inlining the allocation into every `_boxed` wrapper costs more code than the call
+   saves. */
+LEAN_EXPORT lean_obj_res lean_res_box(lean_res r, size_t mask);
+LEAN_EXPORT lean_obj_res lean_res_box_borrowed(lean_res r, size_t mask);
+
+static inline lean_res lean_res_unbox(b_lean_obj_arg o) {
+    if (lean_is_scalar(o)) {
+        return lean_res_mk(lean_unbox(o), lean_box(0));
+    } else {
+        lean_object * v = lean_ctor_get(o, 0);
+        lean_inc(v);
+        return lean_res_mk(lean_ptr_tag(o), v);
+    }
+}
+
 /* Closures */
 
 static inline void * lean_closure_fun(lean_object * o) { return lean_to_closure(o)->m_fun; }
@@ -1758,7 +1792,23 @@ static inline lean_obj_res lean_thunk_get_own(b_lean_obj_arg t) {
 
 LEAN_EXPORT void lean_init_task_manager(void);
 LEAN_EXPORT void lean_init_task_manager_using(unsigned num_workers);
+/* First settles pending libuv operations: writes and shutdowns get up to 2 seconds, then every other
+   operation fails with the error `IO.Error.isCanceled` matches, as does every new one until the next
+   `lean_init_task_manager`, and `IO.checkCanceled` holds in every task. If a blocked
+   `(sync := true)` continuation keeps the event loop thread, or a continuation of a failed operation
+   does not return, gives up on it once no task is queued or running and returns without finalizing
+   the task manager, which that continuation still needs and the next `lean_init_task_manager` reuses
+   once the loop thread is free and what the finalization took is settled. The next
+   `lean_finalize_task_manager` also waits for such a continuation. Never returns once an
+   `IO.Process.exit` has started. */
 LEAN_EXPORT void lean_finalize_task_manager(void);
+/* Call last before the process exits with `code`, after `lean_finalize_task_manager`: makes libuv safe
+   for `exit()` by taking the event loop lock for good, so that every later libuv call blocks. If
+   `lean_finalize_task_manager` gave up on a continuation, or the lock is not free or a running DNS
+   lookup or random-byte request has not completed within a second, ends the process with `code`
+   instead as `IO.Process.forceExit` does, after flushing standard output and standard error. Never
+   returns while an `IO.Process.exit` is ending the process. */
+LEAN_EXPORT void lean_finalize_for_exit_with_code(int code);
 
 /* All priorities above `Task.Priority.max` mean the same; `UINT_MAX` is reserved for synchronous tasks. */
 static inline unsigned lean_task_prio_of_nat(lean_obj_arg prio) {

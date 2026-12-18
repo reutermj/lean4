@@ -127,9 +127,9 @@ inductive Step where
   /-- `lean4export` on the challenge/solution or the module that we check. -/
   | exportModule (kind : ModuleKind)
   /--
-  Comparing statements in comparator.
+  Comparing statements in comparator or in the compare-capable kernel named `name`.
   -/
-  | compareStatements
+  | compareStatements (name : String)
   /--
   Checking absence of illegal axioms in comparator.
   -/
@@ -149,6 +149,27 @@ structure State where
 /-- The report of `step`, which was skipped if it never ran. -/
 def State.get (s : State) (step : Step) : StepReport :=
   s.steps.getD step { judgement := .skipped, output := .str "" }
+
+public structure ExternalKernel where
+  command : Array String
+  comparer : Bool := false
+  deriving Repr
+
+public instance : Lean.FromJson ExternalKernel where
+  fromJson? j := do
+    if let .arr _ := j then
+      return { command := ← Lean.fromJson? j }
+    return {
+      command := ← j.getObjValAs? (Array String) "command"
+      comparer := (← Lean.fromJson? (α := Option Bool) (j.getObjValD "comparer")).getD false
+    }
+
+public instance : Lean.ToJson ExternalKernel where
+  toJson k :=
+    if k.comparer then
+      Lean.Json.mkObj [("command", Lean.toJson k.command), ("comparer", true)]
+    else
+      Lean.toJson k.command
 
 structure Context where
   projectDir : System.FilePath
@@ -177,9 +198,9 @@ structure Context where
   whichLean4Export : System.FilePath
   whichLeanChecker : System.FilePath
   whichEnvBin : System.FilePath
-  externalKernels : (Std.TreeMap String (Array String))
-  /-- The checkers `--paranoid` adds, each as a name and a command as for `externalKernels`. -/
-  bundledKernels : Array (String × Array String)
+  externalKernels : Std.TreeMap String ExternalKernel
+  /-- The checkers `--paranoid` adds, each as a name and a kernel as for `externalKernels`. -/
+  bundledKernels : Array (String × ExternalKernel)
   moduleStore : Std.HashMap ModuleKind System.FilePath
   /--
   Whether the run prints a JSON report instead of its progress.
@@ -211,7 +232,7 @@ public structure SandboxArgs where
   cwd : Option System.FilePath := none
 
 @[inline]
-def getExternalKernels : M (Std.TreeMap String (Array String)) := do return (← read).externalKernels
+def getExternalKernels : M (Std.TreeMap String ExternalKernel) := do return (← read).externalKernels
 
 @[inline]
 def getTheoremNames : M (Array Lean.Name) := do return (← read).theoremNames
@@ -252,11 +273,13 @@ def passStderr (stderr : String) : M Unit := do
   else
     IO.eprint stderr
 
+def recordAll (steps : Array Step) (judgement : StepJudgement) (msg := "") : M Unit :=
+  modify fun s =>
+    let report := { judgement, output := s.output?.getD (.str msg) }
+    { steps := steps.foldl (·.insert · report) s.steps, output? := none }
+
 def record (step : Step) (judgement : StepJudgement) (msg := "") : M Unit :=
-  modify fun s => {
-    steps := s.steps.insert step { judgement, output := s.output?.getD (.str msg) }
-    output? := none
-  }
+  recordAll #[step] judgement msg
 
 /--
 Runs `x` as `step`, which fails if `x` throws. Steps do not nest: what `x` outputs goes to the first
@@ -344,7 +367,7 @@ def buildBwrapArgs (spawnArgs : SandboxArgs) (env : Array (String × String))
     "--setenv", "HOME", "/tmp/home",
     "--unshare-all",
     "--die-with-parent",
-    "--cap-drop ALL",
+    "--cap-drop", "ALL",
     "--new-session"
   ]
   let args := if spawnArgs.network then args ++ #["--share-net"] else args
@@ -799,9 +822,18 @@ def withSafeBuildAndExport (kind : ModuleKind) (module : Lean.Name) (decls : Arr
     safeLakeBuild kind #[module]
     withSafeExport kind module decls f
 
-def runExternalKernel (kernelName : String) (kernelCommand : Array String)
-    (solutionPath : System.FilePath) : M (Option String) := do
-  progress s!"Running {kernelName} kernel on solution"
+def runExternalKernel (kernelName : String) (kernel : ExternalKernel)
+    (solutionPath : System.FilePath) (challengePath? : Option System.FilePath := none) :
+    M (Option String) := do
+  let challengePath? := if kernel.comparer then challengePath? else none
+  let kernelCommand := kernel.command
+  let (steps, rejected, accepted) :=
+    if challengePath?.isSome then
+      (#[.compareStatements kernelName, .kernel kernelName], "the solution or its statements",
+        "the solution and its statements")
+    else
+      (#[.kernel kernelName], "the solution", "the solution")
+  progress s!"Running {kernelName} kernel on {accepted}"
   -- just always put out a nanoda-like config file for now
   IO.FS.withTempFile fun configHandle configPath => do
     let legalAxioms ← getLegalAxioms
@@ -817,7 +849,9 @@ def runExternalKernel (kernelName : String) (kernelCommand : Array String)
     configHandle.flush
 
     let mut kernelArgs := kernelCommand[1...*].toArray
-    if isNanodaKernel kernelName then
+    if let some challengePath := challengePath? then
+      kernelArgs := kernelArgs ++ #[challengePath.toString, solutionPath.toString]
+    else if isNanodaKernel kernelName then
       kernelArgs := kernelArgs.push configPath.toString
     else
       kernelArgs := kernelArgs.push solutionPath.toString
@@ -830,7 +864,7 @@ def runExternalKernel (kernelName : String) (kernelCommand : Array String)
       args := kernelArgs,
       envPass := #["LEAN_ABORT_ON_PANIC", "LEAN_NUM_THREADS"],
       envOverride := #[("LEAN_ABORT_ON_PANIC", some "1")]
-      readablePaths := #[configPath.toString, solutionPath.toString, kernelExe, ← getLeanPrefix]
+      readablePaths := #[configPath, solutionPath, kernelExe, ← getLeanPrefix] ++ challengePath?.toArray
       writablePaths := #[]
       tmpfsPaths := ← forbiddenPaths
       cwd := some (← Std.Internal.UV.System.osTmpdir)
@@ -838,18 +872,18 @@ def runExternalKernel (kernelName : String) (kernelCommand : Array String)
     try
       let ret ← runSandBoxedExitCode spawnArgs
       if ret != 0 then
-        progress s!"{kernelName} kernel rejected the solution"
+        progress s!"{kernelName} kernel rejected {rejected}"
         let msg := s!"{kernelName} exited with {ret}"
-        record (.kernel kernelName) .failure msg
+        recordAll steps .failure msg
         return some msg
       else
-        progress s!"{kernelName} kernel accepts the solution"
-        record (.kernel kernelName) .success
+        progress s!"{kernelName} kernel accepts {accepted}"
+        recordAll steps .success
         return none
     catch e => do
       progress s!"Error while interacting with {kernelName} kernel"
       let msg := s!"Error while interacting with {kernelName} kernel: {e.toString}"
-      record (.kernel kernelName) .failure msg
+      recordAll steps .failure msg
       return some msg
 where
   isNanodaKernel (kernelName : String) : Bool :=
@@ -860,10 +894,10 @@ def builtinKernelName : String := "Lean default"
 
 def runBuiltinKernel (solutionPath : System.FilePath) : M (Option String) := do
   let cmd := #[(← read).whichLeanChecker.toString, "--silent", "--from-export"]
-  runExternalKernel builtinKernelName cmd solutionPath
+  runExternalKernel builtinKernelName { command := cmd } solutionPath
 
-/-- Runs every checker the context names over the export, Lean's own kernel last. -/
-def runKernels (exportPath : System.FilePath) : M Unit := do
+def runKernels (exportPath : System.FilePath) (challengePath? : Option System.FilePath := none) :
+    M Unit := do
   /-
   The allocator may still be holding on to the pages from the comparison procedure that just
   happened. As we are about to wait for a bunch of external processes for a while we encourage it to
@@ -871,10 +905,10 @@ def runKernels (exportPath : System.FilePath) : M Unit := do
   -/
   Runtime.releaseFreeMemory
   let mut result := none
-  for (kernelName, kernelCommand) in ← getExternalKernels do
-    result := result <|> (← runExternalKernel kernelName kernelCommand exportPath)
-  for (kernelName, kernelCommand) in (← read).bundledKernels do
-    result := result <|> (← runExternalKernel kernelName kernelCommand exportPath)
+  for (kernelName, kernel) in ← getExternalKernels do
+    result := result <|> (← runExternalKernel kernelName kernel exportPath challengePath?)
+  for (kernelName, kernel) in (← read).bundledKernels do
+    result := result <|> (← runExternalKernel kernelName kernel exportPath challengePath?)
   result := result <|> (← runBuiltinKernel exportPath)
   if let some error := result then
     throw <| IO.userError error
@@ -928,15 +962,17 @@ def builtinTargets : M (Array Lean.Name) := do
     additional := additional ++ #[``Quot, ``Quot.mk, ``Quot.lift, ``Quot.ind]
   return additional
 
+def builtinComparerName : String := "comparator"
+
 def verifyMatch (challengeExportPath : System.FilePath) (solutionExportPath : System.FilePath) :
     M Unit := do
   verifyCompare
-  runKernels solutionExportPath
+  runKernels solutionExportPath challengeExportPath
 where
   verifyCompare : M Unit := do
     let theoremNames ← getTheoremNames
     let definitionNames ← getDefinitionNames
-    let solution ← step .compareStatements do
+    let solution ← step (.compareStatements builtinComparerName) do
       let challenge ← LeanExport.parseStream <| .ofHandle (← IO.FS.Handle.mk challengeExportPath .read)
       let solution ← LeanExport.parseStream <| .ofHandle (← IO.FS.Handle.mk solutionExportPath .read)
       let targets := (← getTheoremNames) ++ (← getLegalAxioms)
@@ -963,7 +999,7 @@ public structure Config where
   definition_names : Option (Array String) := none
   permitted_axioms : Array String
   enable_nanoda? : Option Bool
-  external_kernels? : Option (Std.TreeMap String (Array String))
+  external_kernels? : Option (Std.TreeMap String ExternalKernel)
   deriving Lean.FromJson, Lean.ToJson, Repr
 
 /--
@@ -991,9 +1027,9 @@ public structure CompareReport where
   -/
   export_solution : StepReport
   /--
-  Check that the statements from Challenge match the ones in Solution.
+  The judgements of comparator and of each compare-capable kernel.
   -/
-  compare_statements : StepReport
+  compare_statements : Std.TreeMap String StepReport
   /--
   Check that the statements from solution do not use illegal axioms.
   -/
@@ -1031,7 +1067,7 @@ public structure CheckReport where
   deriving Lean.FromJson, Lean.ToJson
 
 /-- The version of the layout of `Report`. -/
-public def Report.currentVersion : StdVer := { major := 0, minor := 1, patch := 0 }
+public def Report.currentVersion : StdVer := { major := 0, minor := 2, patch := 0 }
 
 /-- What `lake comparator --json` and `lake check --json` print. -/
 public structure Report (α : Type) where
@@ -1062,13 +1098,19 @@ def State.kernelReports (s : State) (ctx : Context) : Std.TreeMap String StepRep
     |>.push builtinKernelName
   names.foldl (init := {}) fun reports name => reports.insert name (s.get (.kernel name))
 
+def State.comparerReports (s : State) (ctx : Context) : Std.TreeMap String StepReport :=
+  let kernels := ctx.externalKernels.toArray ++ ctx.bundledKernels
+  let names := kernels.filter (·.2.comparer) |>.map (·.1)
+    |>.push builtinComparerName
+  names.foldl (init := {}) fun reports name => reports.insert name (s.get (.compareStatements name))
+
 def State.toCompareReport (s : State) (ctx : Context) (config : Config) : CompareReport where
   resolve_dependencies := s.get .resolveDependencies
   build_challenge := s.get <| .buildModule .challenge
   export_challenge := s.get <| .exportModule .challenge
   build_solution := s.get <| .buildModule .solution
   export_solution := s.get <| .exportModule .solution
-  compare_statements := s.get .compareStatements
+  compare_statements := s.comparerReports ctx
   check_axioms := s.get .checkAxioms
   kernel_reports := s.kernelReports ctx
   config
@@ -1122,18 +1164,22 @@ def checkManifest (cmd : String) (projectDir : System.FilePath) : IO (Option Exi
     there first.")
 
 /--
-The checkers release toolchains bundle besides `leanchecker`, each as a name and a command as for
-`Context.externalKernels`.
+The checkers release toolchains bundle besides `leanchecker`, each as a name and a kernel as for
+`Context.externalKernels`. With `compare`, those that can also compare statements are comparers.
 -/
-def bundledKernels (lean : LeanInstall) : Array (String × Array String) :=
-  let exe (name : String) := lean.binDir / name |>.addExtension System.FilePath.exeExtension
+def bundledKernels (lean : LeanInstall) (compare : Bool) : Array (String × ExternalKernel) :=
+  let exe (name : String) := lean.binDir / name |>.addExtension System.FilePath.exeExtension |>.toString
   #[
-    ("Lean paranoid", #[(exe "leanchecker-paranoid").toString, "--silent", "--from-export"]),
+    ("Lean paranoid", { command := #[exe "leanchecker-paranoid", "--silent", "--from-export"] }),
     -- lean4lean and nanoda: disabled until caught up with the kernel renovation
-    -- ("lean4lean", #[(exe "lean4lean").toString, "--import"]),
-    -- ("nanoda", #[(exe "nanoda_bin").toString]),
-    ("con-leche", #[(exe "con-leche").toString]),
-    ("con-ron", #[(exe "con-ron").toString])
+    -- ("lean4lean", { command := #[exe "lean4lean", "--import"] }),
+    -- ("nanoda", { command := #[exe "nanoda_bin"] }),
+    ("con-leche",
+      if compare then
+        { command := #[exe "con-leche", "--compare"], comparer := true }
+      else
+        { command := #[exe "con-leche"] }),
+    ("con-ron", { command := #[exe "con-ron"] })
   ]
 
 def resolveModuleStore (cmd : String)
@@ -1184,7 +1230,8 @@ def mkContext (cmd : String) (paranoid : Bool) (inadvisablyNoSandbox : Bool) (js
     | return .error (← cannotRun s!"`lake {cmd}` needs `git` on PATH to build inside the sandbox")
   let some envBinPath ← whichExe "env"
     | return .error (← cannotRun s!"`lake {cmd}` needs `env` on PATH to build inside the sandbox")
-  let bundledKernels := if paranoid then Check.bundledKernels lean else #[]
+  let bundledKernels :=
+    if paranoid then Check.bundledKernels lean (compare := cmd == "comparator") else #[]
 
   return .ok {
     projectDir := ← IO.FS.realPath projectDir
@@ -1209,19 +1256,19 @@ def mkContext (cmd : String) (paranoid : Bool) (inadvisablyNoSandbox : Bool) (js
   }
 
 /-- Resolves the external kernels a configuration asks for. -/
-def resolveExternalKernels (cfg : Config) : IO (Except ExitCode (Std.TreeMap String (Array String))) := do
+def resolveExternalKernels (cfg : Config) : IO (Except ExitCode (Std.TreeMap String ExternalKernel)) := do
   let mut externalKernels := cfg.external_kernels?.getD {}
   if cfg.enable_nanoda?.getD false && !externalKernels.isEmpty then
     return .error (← cannotRun "cannot use `enable_nanoda` and `external_kernels` at the same \
       time; register nanoda in the list instead")
-  for (kernelName, kernelCommand) in externalKernels do
-    if kernelCommand.isEmpty then
+  for (kernelName, kernel) in externalKernels do
+    if kernel.command.isEmpty then
       return .error (← cannotRun s!"`{kernelName}` has an empty command")
   if cfg.enable_nanoda?.getD false then
-    externalKernels := externalKernels.insert "nanoda" #["nanoda_bin"]
-  for (kernelName, kernelCommand) in externalKernels do
-    if (← whichExe kernelCommand[0]!).isNone then
-      return .error (← cannotRun s!"`{kernelName}` kernel `{kernelCommand[0]!}` was not found")
+    externalKernels := externalKernels.insert "nanoda" { command := #["nanoda_bin"] }
+  for (kernelName, kernel) in externalKernels do
+    if (← whichExe kernel.command[0]!).isNone then
+      return .error (← cannotRun s!"`{kernelName}` kernel `{kernel.command[0]!}` was not found")
   return .ok externalKernels
 
 def standardAxioms : Array Lean.Name :=
@@ -1292,6 +1339,9 @@ public def runComparator (configFile? : Option System.FilePath)
   let ownKernels := base.bundledKernels.map (·.1) |>.push builtinKernelName
   if let some name := ownKernels.find? externalKernels.contains then
     return ← cannotRun s!"the external kernel `{name}` has the name of a kernel Lake runs itself"
+  if externalKernels.contains builtinComparerName then
+    return ← cannotRun s!"the external kernel `{builtinComparerName}` has the name of Lake's own \
+      comparer"
 
   let needsProject := !(moduleStore.contains .challenge && moduleStore.contains .solution)
   if needsProject then

@@ -30,6 +30,7 @@ public import Lean.Compiler.LCNF.CoalesceRC
 public import Lean.Compiler.LCNF.Toposort
 public import Lean.Compiler.LCNF.ExpandResetReuse
 public import Lean.Compiler.LCNF.SimpleGroundExpr
+public import Lean.Compiler.LCNF.UnboxResults
 
 public section
 
@@ -142,6 +143,7 @@ def builtinPassManager : PassManager := {
     toImpure,
   ]
   impurePasses := #[
+    unboxResults,
     pushProj (occurrence := 0),
     insertResetReuse,
     elimDeadVars (phase := .impure) (occurrence := 0),
